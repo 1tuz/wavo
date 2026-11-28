@@ -52,6 +52,8 @@ at a time: port it, match the reference exactly, make it fast, move on. Tick a p
 
 Open:
 
+- **GigaAM-v4 e2e RNN-T:** separate native Zapformer family, local GGUF converter,
+  CPU, GPU and masked Core ML encoder. [Plan](plans/20261127-gigaam-v4.md).
 - **Moonshine:** fast (phase 16), the language fine-tunes (17), the streaming variants one-shot
   (18, optional). [Plan](plans/20261011-moonshine.md)
 - **Fast kernels beyond Apple.** The GEMM on F16 16×16 cooperative matrices runs on NVIDIA

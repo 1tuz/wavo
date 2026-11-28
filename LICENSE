@@ -4,6 +4,7 @@ Copyright (c) 2026 vladkens
 Copyright (c) 2026 The transcribe.cpp authors
 Copyright (c) 2026 the parakeet.cpp authors
 Copyright (c) 2023-2026 The ggml authors
+Copyright (c) 2026 Giga
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -23,3 +24,16 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+GigaAM-v4 Zapformer portions
+---------------------------
+
+The Zapformer implementation in src/gigaam4/ and the projection conversion in
+scripts/convert-gigaam-v4.py adapt the formulas and structure of gigaam/encoder.py
+from GigaAM, commit e9bbf2e773eedd217c6f0d3b89b9728c41332b7d.
+https://github.com/salute-developers/GigaAM
+
+That source identifies its Zapformer section as adapted from Xiaomi Corp.,
+Daniel Povey and Zengwei Yao under the Apache License, Version 2.0. This port
+changes the implementation to native Rust, WGSL and Core ML MIL, with explicit
+GGUF weights and offline masks. The original Apache-2.0 attribution and terms
+are retained for those portions; see LICENSE-APACHE-2.0.

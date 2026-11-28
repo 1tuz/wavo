@@ -581,6 +581,16 @@ impl Gpu {
     &self.info
   }
 
+  /// Compiles a model family's portable kernels on this device. The checked WGSL path keeps
+  /// bounds checks for these kernels; the shared GEMM and attention tiers are unchanged.
+  pub(crate) fn model_pipelines(&self, source: &str, entries: &[&str]) -> Vec<Pipeline> {
+    let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+      label: Some("model kernels"),
+      source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    entries.iter().map(|entry| pipeline(&self.device, &module, entry, &[])).collect()
+  }
+
   /// Whether the tensor GEMM computes a small product right, over two tiles of rows: c[r][j] =
   /// j % 32 + r % 32, with a[r][x] = x + r % 32 and W[j][x] = 1 where x = j % 32, else 0.
   fn probe_tensor(&self) -> bool {
@@ -1349,7 +1359,13 @@ impl<'a> Pass<'a> {
   }
 
   /// Dispatches `kernel` with `buffers` bound in order and `params` as immediates.
-  fn run(&mut self, kernel: &Pipeline, buffers: &[&Buffer], params: &[u32], size: [usize; 3]) {
+  pub(crate) fn run(
+    &mut self,
+    kernel: &Pipeline,
+    buffers: &[&Buffer],
+    params: &[u32],
+    size: [usize; 3],
+  ) {
     // A group fits only the pipeline and buffers it was made for (the GEMM picks its tile per
     // call, the tensor GEMM's f16 input may grow).
     let cached =

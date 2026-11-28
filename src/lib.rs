@@ -265,6 +265,7 @@ mod error;
 mod fft;
 mod gguf;
 mod gigaam;
+mod gigaam4;
 mod gpu;
 #[cfg(feature = "hub")]
 #[cfg_attr(docsrs, doc(cfg(feature = "hub")))]
@@ -354,6 +355,7 @@ pub struct Model {
 
 enum Family {
   Gigaam(Box<gigaam::Gigaam>),
+  GigaamV4(Box<gigaam4::GigaamV4>),
   Parakeet(Box<parakeet::Parakeet>),
   Whisper(Box<whisper::Whisper>),
   Moonshine(Box<moonshine::Moonshine>),
@@ -502,10 +504,12 @@ pub enum Backend {
 }
 
 /// The families with a Neural Engine program, and the function that writes it. [`Backend::Auto`]
-/// takes the Neural Engine for them: on an M1 and M2 it runs their encoders 2–5× faster than the
-/// GPU (Whisper's and Moonshine's slower).
-const NEURAL_ENGINE: &[(&str, ane::Build)] =
-  &[("parakeet", parakeet::ane::build), ("gigaam", gigaam::ane::build)];
+/// takes a previously prepared program for these families on an eligible Mac.
+const NEURAL_ENGINE: &[(&str, ane::Build)] = &[
+  ("parakeet", parakeet::ane::build),
+  ("gigaam", gigaam::ane::build),
+  ("gigaam_v4", gigaam4::ane::build),
+];
 
 /// Whether the GPU wavo picks first is a hardware one.
 fn hardware_gpu() -> bool {
@@ -542,9 +546,9 @@ impl Model {
   /// # Errors
   ///
   /// - [`Error::Io`]: the file can't be read.
-  /// - [`Error::Model`]: not a GGUF, an architecture other than `gigaam`, `parakeet`, `whisper` and
-  ///   `moonshine` (a diarization model is for [`Diarizer::load`]), or a missing or mismatched
-  ///   tensor or metadata key.
+  /// - [`Error::Model`]: not a GGUF, an architecture other than `gigaam`, `gigaam_v4`, `parakeet`,
+  ///   `whisper` and `moonshine` (a diarization model is for [`Diarizer::load`]), or a missing or
+  ///   mismatched tensor or metadata key.
   /// - [`Error::Adapter`], [`Error::Device`]: no GPU, or not one the model can run on.
   ///
   /// # Examples
@@ -606,11 +610,12 @@ impl Model {
     };
     let family = match arch {
       "gigaam" => Family::Gigaam(Box::new(gigaam::Gigaam::load(&g, target)?)),
+      "gigaam_v4" => Family::GigaamV4(Box::new(gigaam4::GigaamV4::load(&g, target)?)),
       "parakeet" => Family::Parakeet(Box::new(parakeet::Parakeet::load(&g, target)?)),
       "whisper" => Family::Whisper(Box::new(whisper::Whisper::load(&g, target)?)),
       "moonshine" => Family::Moonshine(Box::new(moonshine::Moonshine::load(&g, target)?)),
       arch => bail!(
-        "general.architecture is {arch:?}, only gigaam, parakeet, whisper and moonshine are supported"
+        "general.architecture is {arch:?}, only gigaam, gigaam_v4, parakeet, whisper and moonshine are supported"
       ),
     };
     Ok(Self { family, languages })
@@ -623,12 +628,14 @@ impl Model {
   /// Moonshine on the GPU run it in one pass, which loses text past the window and fails past 1.5
   /// times it. Whisper and Parakeet take any length, and on the Neural Engine audio past its 15 s
   /// window is split at pauses here, as `transcribe_long` would. Audio too short for one encoder
-  /// frame gives an empty transcript.
+  /// frame gives an empty transcript. GigaAM-v4 takes up to 25 s on CPU/GPU; use
+  /// `transcribe_long` for longer recordings. Its Core ML encoder uses 15 s pieces.
   ///
   /// # Errors
   ///
   /// - [`Error::AudioTooLong`]: GigaAM or Moonshine on the GPU, and the audio is longer than 1.5
-  ///   times [`max_audio_ms`](Self::max_audio_ms) (37.5 s for GigaAM, 45 s for Moonshine).
+  ///   times [`max_audio_ms`](Self::max_audio_ms) (37.5 s for GigaAM-v3, 45 s for Moonshine), or
+  ///   GigaAM-v4 on CPU/GPU with more than 25 s.
   /// - The GPU failed: [`Error::Gpu`], [`Error::Poll`], [`Error::Readback`] or [`Error::Map`]; or
   ///   Core ML did: [`Error::NeuralEngine`].
   ///
@@ -672,6 +679,13 @@ impl Model {
       return self.pieces(pcm, (ane::WINDOW / 16) as u32, options, |_| ControlFlow::Continue(()));
     }
 
+    if matches!(&self.family, Family::GigaamV4(_)) && pcm.len() > gigaam4::WINDOW_MS as usize * 16 {
+      return Err(Error::AudioTooLong {
+        ms: (pcm.len() as u64).div_ceil(16),
+        max_ms: gigaam4::WINDOW_MS,
+      });
+    }
+
     // One pass over the whole audio: a little past the window still matches the reference (the
     // 34-35 s fixtures), from ~45 s the tail is dropped or made up, and much longer audio
     // overruns the GPU's 65 535 workgroups per dispatch.
@@ -685,6 +699,7 @@ impl Model {
 
     let mut transcript = match &self.family {
       Family::Gigaam(m) => m.transcribe(pcm)?,
+      Family::GigaamV4(m) => m.transcribe(pcm)?,
       Family::Parakeet(m) => m.transcribe(pcm)?,
       Family::Whisper(m) => {
         let (mut t, i) = m.transcribe(pcm, language)?;
@@ -767,7 +782,8 @@ impl Model {
   /// pieces of up to this length: Whisper runs longer audio in windows of it, the Neural Engine
   /// splits it at pauses, GigaAM and Moonshine on the GPU lose text past it and
   /// [`transcribe`](Self::transcribe) rejects 1.5 times it. `None` for Parakeet on the GPU, which
-  /// has no such window.
+  /// has no such window. GigaAM-v4 uses a bounded 25 000 ms window on CPU/GPU and rejects
+  /// longer single-pass input; this is an execution limit, not a claimed training limit.
   pub fn max_audio_ms(&self) -> Option<u32> {
     if self.on_ane() {
       return Some((ane::WINDOW / 16) as u32);
@@ -776,6 +792,7 @@ impl Model {
     match &self.family {
       // No GGUF key holds GigaAM's window; transcribe.cpp hardcodes the same 25 s.
       Family::Gigaam(_) => Some(25_000),
+      Family::GigaamV4(_) => Some(gigaam4::WINDOW_MS),
       // Its window; `transcribe` still takes any length in 30 s windows, as transcribe.cpp does.
       Family::Whisper(_) => Some(30_000),
       // transcribe.cpp advises 48.5 s; 30 s keeps fast speech under the 194-token cap.
@@ -903,11 +920,29 @@ impl Model {
     &self.languages
   }
 
+  /// The checked GGUF architecture: `gigaam`, `gigaam_v4`, `parakeet`, `whisper` or
+  /// `moonshine`. A host can use this after loading to validate a locally imported model.
+  ///
+  /// ```no_run
+  /// let model = wavo::Model::load_with("gigaam-v4-e2e-f16.gguf", wavo::Backend::Cpu)?;
+  /// assert_eq!(model.architecture(), "gigaam_v4");
+  /// # Ok::<(), wavo::Error>(())
+  /// ```
+  pub fn architecture(&self) -> &'static str {
+    match &self.family {
+      Family::Gigaam(_) => "gigaam",
+      Family::GigaamV4(_) => "gigaam_v4",
+      Family::Parakeet(_) => "parakeet",
+      Family::Whisper(_) => "whisper",
+      Family::Moonshine(_) => "moonshine",
+    }
+  }
+
   /// Whether [`Options::language`] may be set, to one of [`languages`](Self::languages): true for
   /// multilingual Whisper models, which then transcribe in that language, and for models of one
   /// language, which take their own code and run as without it. False for models that detect
-  /// among several languages themselves and can't be told one (Parakeet v3 and ultra): every code
-  /// fails there with [`Error::Language`], so leave the option `None`.
+  /// among several languages themselves and can't be told one (Parakeet v3, ultra and GigaAM-v4):
+  /// every code fails there with [`Error::Language`], so leave the option `None`.
   ///
   /// # Examples
   ///
@@ -959,6 +994,7 @@ impl Model {
   pub fn device(&self) -> &Device {
     match &self.family {
       Family::Gigaam(m) => m.device(),
+      Family::GigaamV4(m) => m.device(),
       Family::Parakeet(m) => m.device(),
       Family::Whisper(m) => m.device(),
       Family::Moonshine(m) => m.device(),

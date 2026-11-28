@@ -82,6 +82,51 @@ Speed is how many times faster than `whisper-turbo`, on the same clips of the sa
 
 Moonshine gives no timestamps. `nemotron-diarization` writes no text: it tells up to 8 speakers apart for `--diarize`. Full names, such as `parakeet-tdt-0.6b-v3`, and a path to a `.gguf` work too.
 
+## GigaAM-v4 from a local conversion
+
+The fork supports the bilingual Russian/English **GigaAM-v4 e2e RNN-T**, with the
+native Zapformer encoder and formatted text output. Its GGUF architecture is
+`gigaam_v4`, separate from the older `gigaam` Conformer models. The converter pins
+[`ai-sage/GigaAM-v4`](https://huggingface.co/ai-sage/GigaAM-v4/tree/9fe3ebf50c9e0cce5eed60d546938632238b6a96)
+to commit `9fe3ebf50c9e0cce5eed60d546938632238b6a96`:
+
+```sh
+uv run scripts/convert-gigaam-v4.py ~/.cache/huggingface/gigaam-v4-e2e-f16.gguf
+```
+
+`--quant f32` preserves unquantized arithmetic weights; `--quant q8_0` quantizes
+eligible large matrices. The convolution weights, normalization, position
+tables, tied stack projections and CPU predictor remain F32. The source's exact stored RoPE tables and
+mel filters are preserved. The script prints the actual output size and SHA-256.
+It reads safetensors without executing remote Python. Python is required only
+for this developer conversion, not for inference or the application.
+
+Load the resulting local file with `Model::load_with(path, Backend::Cpu)`,
+`Backend::Gpu` (Metal on macOS) or `Backend::NeuralEngine`. The last requires
+`Model::prepare` on that Mac first. Core ML is configured for CPU and Neural
+Engine execution; operator placement is decided by Core ML. CPU/GPU accept up
+to 25 s per pass; Core ML uses masked 15 s windows. `transcribe_long` splits
+longer audio. This is offline recognition; SpeechRuntime owns VAD and sessions.
+The model detects Russian/English internally and does not accept a forced
+`Options::language`.
+
+There is no `hub::MODELS` download entry until a converted artifact is published.
+Use the local GGUF path. Development and platform validation are tracked in the
+[GigaAM-v4 plan](plans/20261127-gigaam-v4.md).
+
+The explicit fixture test downloads no model or audio on its own. Fetch its three
+SHA-256 checked clips, then run it against the converted file:
+
+```sh
+uv run scripts/samples-gigaam-v4.py
+WAVO_GIGAAM_V4_GGUF=~/.cache/huggingface/gigaam-v4-e2e-f16.gguf \
+  cargo test --release --locked --no-default-features --test gigaam4 cpu -- --ignored
+```
+
+Replace `cpu` with `gpu` to exercise the full GPU path on the current machine.
+The fixture checks text, token pieces and emission times (within one 40 ms
+encoder frame), plus silence, too-short input and the single-pass length limit.
+
 ## Credits
 
 wavo's kernels and algorithms are built from the ideas and code of these projects:
@@ -89,6 +134,7 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT): the reference wavo matches, its GGUF format, converters, models and test clips. wavo's FFT, mel frontends, TDT and Whisper decoding, repetition guard and SentencePiece decoding follow its code.
 - [ggml](https://github.com/ggml-org/ggml) (MIT): kernels adapted from it. Flash attention after Vulkan's `flash_attn_cm1.comp`, the Q8_0 matrix multiplication after ggml-metal's `kernel_mul_mm`, and GELU's erf.
 - [parakeet.cpp](https://github.com/mudler/parakeet.cpp) (MIT): the diarization model's GGUF and the reference wavo's diarization matches; its streaming speaker cache follows parakeet.cpp's code.
+- [GigaAM](https://github.com/salute-developers/GigaAM/tree/e9bbf2e773eedd217c6f0d3b89b9728c41332b7d) (MIT, with Apache-2.0 Zapformer portions attributed to Xiaomi Corp., Daniel Povey and Zengwei Yao): GigaAM-v4's native encoder and conversion; see `LICENSE` and `LICENSE-APACHE-2.0`.
 - [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT), [Hugging Face transformers](https://github.com/huggingface/transformers) and [NVIDIA NeMo](https://github.com/NVIDIA/NeMo) (Apache-2.0): algorithms that reached wavo through transcribe.cpp's ports.
 
 **Models.** wavo ships no weights: `wavo pull` downloads the GGUF conversions that [handy-computer](https://huggingface.co/handy-computer) publishes on Hugging Face, and [vladkens](https://huggingface.co/vladkens) for the Hebrew models, the Ukrainian Parakeet and GigaAM Multilingual, under the original licenses:
@@ -96,6 +142,7 @@ wavo's kernels and algorithms are built from the ideas and code of these project
 - Parakeet TDT ([v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), [v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)) © NVIDIA, CC-BY-4.0
 - [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) © Moondream, CC-BY-4.0
 - [GigaAM v3](https://huggingface.co/ai-sage/GigaAM-v3) © Sber, MIT
+- [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) © Giga, MIT; locally converted by the script above.
 - [GigaAM Multilingual](https://huggingface.co/ai-sage/GigaAM-Multilingual) © Sber, MIT
 - Whisper © OpenAI, MIT for [large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) and Apache-2.0 for the other sizes (such as [large-v3](https://huggingface.co/openai/whisper-large-v3)), as their model cards state
 - Moonshine ([tiny](https://huggingface.co/UsefulSensors/moonshine-tiny), [base](https://huggingface.co/UsefulSensors/moonshine-base)) © Useful Sensors, MIT

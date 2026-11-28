@@ -4,11 +4,11 @@ version = "0.6.0"
 edition = "2024"
 description = "Speech-to-text in pure Rust on the GPU (Metal, Vulkan, DX12) or a Mac's Neural Engine: Parakeet, GigaAM, Whisper and Moonshine, as a library and an ollama-like CLI."
 authors = ["vladkens"]
-license = "MIT"
+license = "MIT AND Apache-2.0"
 repository = "https://github.com/vladkens/wavo"
 documentation = "https://docs.rs/wavo"
 readme = "readme.md"
-include = ["/src/**/*.rs", "/src/**/*.wgsl", "/src/**/*.metal", "/examples/hub.rs", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/readme.md"]
+include = ["/src/**/*.rs", "/src/**/*.wgsl", "/src/**/*.metal", "/examples/hub.rs", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/LICENSE-APACHE-2.0", "/readme.md"]
 keywords = ["speech-to-text", "speech-recognition", "transcription", "whisper", "parakeet"]
 categories = ["multimedia::audio", "artificial-intelligence", "accessibility", "command-line-utilities"]
 

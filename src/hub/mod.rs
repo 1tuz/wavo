@@ -663,10 +663,16 @@ mod tests {
       assert!(repo.len() == 2 && !repo.contains(&""), "{}: {}", m.name, m.card);
     }
 
-    // `neural_engine` looks a program up by the family lowercased: a renamed family fails here.
+    // `neural_engine` looks a published model up by the family lowercased. Local-only
+    // architectures have a program before there is a reviewed downloadable artifact.
+    let local_only = ["gigaam_v4"];
     for (arch, _) in crate::NEURAL_ENGINE {
-      assert!(MODELS.iter().any(|m| m.family.to_lowercase() == *arch), "{arch}");
+      assert!(
+        local_only.contains(arch) || MODELS.iter().any(|m| m.family.to_lowercase() == *arch),
+        "{arch}"
+      );
     }
+    assert!(crate::program("gigaam_v4").is_some());
 
     assert!(lookup("gigaam-v3").unwrap().neural_engine());
     assert!(!lookup("moonshine-tiny").unwrap().neural_engine());

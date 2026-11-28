@@ -6,9 +6,9 @@
 
 pub mod ane;
 mod cpu;
-mod decoder;
+pub(super) mod decoder;
 mod encoder;
-mod frontend;
+pub(super) mod frontend;
 
 use decoder::Decoder;
 use encoder::Encoder;
