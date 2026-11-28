@@ -149,3 +149,133 @@ pub fn ctc(logits: &[f32], classes: usize, blank: usize) -> Vec<(u32, u32)> {
   }
   out
 }
+
+/// Viterbi-aligns a known CTC label sequence to frame logits. Returns the inclusive start and end
+/// frame for every target label, covering the full contiguous run assigned to that label state.
+/// Repeated adjacent labels must pass through a blank state, as required by CTC collapse.
+pub fn align_ctc(
+  logits: &[f32],
+  classes: usize,
+  blank: usize,
+  target: &[usize],
+) -> Result<Vec<(u32, u32)>> {
+  if classes == 0 || blank >= classes || !logits.len().is_multiple_of(classes) {
+    return Err(crate::error::Error::Model("invalid CTC alignment logits".into()));
+  }
+  if target.is_empty() || target.iter().any(|&label| label >= classes || label == blank) {
+    return Err(crate::error::Error::Model("invalid CTC alignment labels".into()));
+  }
+  let frames = logits.len() / classes;
+  let states = target.len() * 2 + 1;
+  let repeated = target.windows(2).filter(|pair| pair[0] == pair[1]).count();
+  if frames < target.len() + repeated {
+    return Err(crate::error::Error::Model("CTC alignment has too few audio frames".into()));
+  }
+  let mut labels = vec![blank; states];
+  for (i, &label) in target.iter().enumerate() {
+    labels[i * 2 + 1] = label;
+  }
+
+  let mut previous = vec![f32::NEG_INFINITY; states];
+  let mut current = vec![f32::NEG_INFINITY; states];
+  let mut back = vec![0u8; frames * states];
+  previous[0] = logits[blank];
+  previous[1] = logits[target[0]];
+
+  for frame in 1..frames {
+    current.fill(f32::NEG_INFINITY);
+    let row = &logits[frame * classes..(frame + 1) * classes];
+    for state in 0..states {
+      let mut best = previous[state];
+      let mut step = 0;
+      if state > 0 && previous[state - 1] > best {
+        best = previous[state - 1];
+        step = 1;
+      }
+      if state > 1
+        && labels[state] != blank
+        && labels[state] != labels[state - 2]
+        && previous[state - 2] > best
+      {
+        best = previous[state - 2];
+        step = 2;
+      }
+      current[state] = best + row[labels[state]];
+      back[frame * states + state] = step;
+    }
+    std::mem::swap(&mut previous, &mut current);
+  }
+
+  let last = states - 1;
+  let mut state = if previous[last] >= previous[last - 1] { last } else { last - 1 };
+  if !previous[state].is_finite() {
+    return Err(crate::error::Error::Model("transcript cannot be aligned to audio".into()));
+  }
+  let mut aligned = vec![None::<(u32, u32)>; target.len()];
+  for frame in (0..frames).rev() {
+    if state % 2 == 1 {
+      let label = &mut aligned[state / 2];
+      match label {
+        Some((start, end)) => {
+          *start = frame as u32;
+          *end = (*end).max(frame as u32);
+        }
+        None => *label = Some((frame as u32, frame as u32)),
+      }
+    }
+    if frame > 0 {
+      state = state.saturating_sub(back[frame * states + state] as usize);
+    }
+  }
+  aligned
+    .into_iter()
+    .map(|span| {
+      span.ok_or_else(|| crate::error::Error::Model("CTC label has no aligned frames".into()))
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod alignment_tests {
+  use super::align_ctc;
+
+  fn logits(labels: &[usize], classes: usize) -> Vec<f32> {
+    let mut values = vec![-10.0; labels.len() * classes];
+    for (frame, &label) in labels.iter().enumerate() {
+      values[frame * classes + label] = 10.0;
+    }
+    values
+  }
+
+  #[test]
+  fn aligns_distinct_labels_to_their_acoustic_frames() {
+    // 0 is blank; 1 is `a`; 2 is `b`.
+    let frames = [0, 1, 1, 0, 2, 2, 0];
+    assert_eq!(align_ctc(&logits(&frames, 3), 3, 0, &[1, 2]).unwrap(), [(1, 2), (4, 5)]);
+  }
+
+  #[test]
+  fn label_spans_include_all_held_frames_and_audio_boundaries() {
+    let frames = [1, 1, 0, 2, 2, 2, 2];
+    assert_eq!(align_ctc(&logits(&frames, 3), 3, 0, &[1, 2]).unwrap(), [(0, 1), (3, 6)]);
+  }
+
+  #[test]
+  fn repeated_labels_must_cross_a_blank_state() {
+    let frames = [0, 1, 0, 1, 0];
+    assert_eq!(align_ctc(&logits(&frames, 3), 3, 0, &[1, 1]).unwrap(), [(1, 1), (3, 3)]);
+    assert!(align_ctc(&logits(&[0, 1], 3), 3, 0, &[1, 1]).is_err());
+  }
+
+  #[test]
+  fn repeated_labels_preserve_the_full_second_run() {
+    let frames = [1, 0, 1, 1, 1];
+    assert_eq!(align_ctc(&logits(&frames, 3), 3, 0, &[1, 1]).unwrap(), [(0, 0), (2, 4)]);
+  }
+
+  #[test]
+  fn rejects_malformed_logits_and_out_of_range_target_labels() {
+    assert!(align_ctc(&[0.0, 1.0], 3, 0, &[1]).is_err());
+    assert!(align_ctc(&[0.0, 1.0, 2.0], 3, 0, &[3]).is_err());
+  }
+}

@@ -49,6 +49,10 @@ pub enum Error {
     /// [`max_audio_ms`](crate::Model::max_audio_ms).
     max_ms: u32,
   },
+  /// Forced alignment failed: the model is not a supported CTC model, the text contains
+  /// unsupported characters, or the target cannot be aligned to the audio.
+  #[error("word alignment: {0}")]
+  Alignment(String),
   /// [`Options::language`](crate::Options::language) names a language the model can't take: one
   /// it doesn't list, or any for a model that detects among several languages itself (Parakeet
   /// v3). The message lists the model's codes when the code isn't one of them.

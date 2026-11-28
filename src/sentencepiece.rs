@@ -32,6 +32,13 @@ impl Tokenizer {
     self.ends.len()
   }
 
+  pub fn id(&self, piece: &str) -> Option<usize> {
+    (0..self.ends.len()).find(|&id| {
+      let start = if id == 0 { 0 } else { self.ends[id - 1] };
+      &self.bytes[start..self.ends[id]] == piece.as_bytes()
+    })
+  }
+
   /// One piece per id: the vocabulary piece (`▁` kept), and for byte tokens the characters they
   /// complete (see `whisper::tokenizer::pieces`).
   pub fn pieces(&self, ids: &[usize]) -> Vec<String> {

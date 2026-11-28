@@ -137,15 +137,10 @@ impl Gigaam {
   }
 
   pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
-    let mel = self.frontend.compute(pcm);
-    if mel.is_empty() {
+    let enc = self.encode(pcm)?;
+    if enc.is_empty() {
       return Ok(Transcript::default());
     }
-    let enc = match &self.backend {
-      Backend::Gpu(gpu) => gpu.1.run(&gpu.0, &mel)?,
-      Backend::Ane(model) => ane::run(model, &mel, self.frontend.mels())?,
-      Backend::Cpu(encoder) => encoder.run(&mel),
-    };
     let ids = match &self.head {
       Head::Rnnt(decoder) => decoder.decode(&enc),
       Head::Ctc { blank } => decoder::ctc(&enc, self.tok.len(), *blank),
@@ -159,5 +154,162 @@ impl Gigaam {
       .map(|((&id, frame), piece)| Token { id: id as u32, piece, start_ms: frame * FRAME_MS })
       .collect();
     Ok(Transcript { text, tokens, language: None })
+  }
+
+  pub fn align_words(&self, pcm: &[f32], text: &str) -> Result<Vec<crate::WordAlignment>> {
+    let Head::Ctc { blank } = &self.head else {
+      return Err(crate::error::Error::Alignment("model is not CTC".into()));
+    };
+    let blank = *blank;
+    if !self.chars {
+      return Err(crate::error::Error::Alignment(
+        "model does not use a character CTC vocabulary".into(),
+      ));
+    }
+    if pcm.is_empty() {
+      return Err(crate::error::Error::Alignment("audio is empty".into()));
+    }
+
+    let (target, ranges, words) = target_words(&self.tok, blank, text)?;
+    let max_frames = pcm.len().div_ceil(FRAME_MS as usize * 16);
+    let repeated = target.windows(2).filter(|pair| pair[0] == pair[1]).count();
+    if target.len() + repeated > max_frames {
+      return Err(crate::error::Error::Alignment("text is longer than the audio can align".into()));
+    }
+    let enc = self.encode(pcm)?;
+    let frames = enc.len() / self.tok.len();
+    if frames == 0 {
+      return Err(crate::error::Error::Alignment("audio is too short to align".into()));
+    }
+    let aligned = decoder::align_ctc(&enc, self.tok.len(), blank, &target)
+      .map_err(|error| crate::error::Error::Alignment(error.to_string()))?;
+    let duration_ms = (pcm.len() as u64).div_ceil(16).min(u32::MAX as u64) as u32;
+    let mut output = Vec::with_capacity(words.len());
+    for (word, range) in words.into_iter().zip(ranges) {
+      let first = aligned[range.start..range.end]
+        .iter()
+        .map(|span| span.0)
+        .min()
+        .ok_or_else(|| crate::error::Error::Alignment("word has no aligned CTC frames".into()))?;
+      let last = aligned[range.start..range.end]
+        .iter()
+        .map(|span| span.1)
+        .max()
+        .ok_or_else(|| crate::error::Error::Alignment("word has no aligned CTC frames".into()))?;
+      let start_ms = first.saturating_mul(FRAME_MS);
+      let end_ms = last.saturating_add(1).saturating_mul(FRAME_MS).min(duration_ms);
+      output.push(crate::WordAlignment { word, start_ms, end_ms });
+    }
+    Ok(output)
+  }
+
+  fn encode(&self, pcm: &[f32]) -> Result<Vec<f32>> {
+    let mel = self.frontend.compute(pcm);
+    if mel.is_empty() {
+      return Ok(Vec::new());
+    }
+    match &self.backend {
+      Backend::Gpu(gpu) => gpu.1.run(&gpu.0, &mel),
+      Backend::Ane(model) => ane::run(model, &mel, self.frontend.mels()),
+      Backend::Cpu(encoder) => Ok(encoder.run(&mel)),
+    }
+  }
+}
+
+fn target_words(tokenizer: &Tokenizer, blank: usize, text: &str) -> Result<WordTarget> {
+  let Some(space) = tokenizer.id(" ") else {
+    return Err(crate::error::Error::Alignment("CTC vocabulary has no space label".into()));
+  };
+  let mut target = Vec::new();
+  let mut ranges = Vec::new();
+  let mut words = Vec::new();
+  for original in text.split_whitespace() {
+    let mut labels = Vec::new();
+    for character in original.chars() {
+      if character.is_numeric() {
+        return Err(crate::error::Error::Alignment(format!(
+          "unsupported numeric character U+{:04X}; spell numbers out before alignment",
+          character as u32
+        )));
+      }
+      if character.is_alphabetic() {
+        for lowered in character.to_lowercase() {
+          let spelling = lowered.to_string();
+          let Some(id) = tokenizer.id(&spelling) else {
+            return Err(crate::error::Error::Alignment(format!(
+              "unsupported character U+{:04X} in alignment text",
+              lowered as u32
+            )));
+          };
+          if id == blank {
+            return Err(crate::error::Error::Alignment("blank label in target text".into()));
+          }
+          labels.push(id);
+        }
+      } else if !is_supported_punctuation(character) {
+        return Err(crate::error::Error::Alignment(format!(
+          "unsupported character U+{:04X} in alignment text",
+          character as u32
+        )));
+      }
+    }
+    if labels.is_empty() {
+      continue;
+    }
+    if !target.is_empty() {
+      target.push(space);
+    }
+    let start = target.len();
+    target.extend(labels);
+    ranges.push(start..target.len());
+    words.push(original.to_string());
+  }
+  if target.is_empty() {
+    return Err(crate::error::Error::Alignment("text contains no supported letters".into()));
+  }
+  Ok((target, ranges, words))
+}
+
+type WordTarget = (Vec<usize>, Vec<std::ops::Range<usize>>, Vec<String>);
+
+fn is_supported_punctuation(character: char) -> bool {
+  character.is_ascii_punctuation()
+    || matches!(character, '«' | '»' | '‘' | '’' | '“' | '”' | '–' | '—' | '…')
+}
+
+#[cfg(test)]
+mod alignment_text_tests {
+  use super::target_words;
+  use crate::sentencepiece::Tokenizer;
+
+  fn tokenizer() -> Tokenizer {
+    let vocabulary: Vec<String> = std::iter::once(" ".to_string())
+      .chain(
+        "abcdefghijklmnopqrstuvwxyzабвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+          .chars()
+          .map(|c| c.to_string()),
+      )
+      .collect();
+    let pieces: Vec<&str> = vocabulary.iter().map(String::as_str).collect();
+    Tokenizer::new(&pieces)
+  }
+
+  #[test]
+  fn keeps_latin_and_cyrillic_in_their_native_scripts() {
+    let tokenizer = tokenizer();
+    let (target, ranges, words) =
+      target_words(&tokenizer, tokenizer.len(), "CI/CD Kubernetes kubectl кубернетес").unwrap();
+    assert_eq!(words, ["CI/CD", "Kubernetes", "kubectl", "кубернетес"]);
+    assert_eq!(ranges, [0..4, 5..15, 16..23, 24..34]);
+    assert_eq!(target.len(), 34);
+  }
+
+  #[test]
+  fn reports_digits_and_unknown_letters_instead_of_rewriting_them() {
+    let tokenizer = tokenizer();
+    assert!(
+      target_words(&tokenizer, tokenizer.len(), "K8s").unwrap_err().to_string().contains("numeric")
+    );
+    assert!(target_words(&tokenizer, tokenizer.len(), "résumé").is_err());
   }
 }

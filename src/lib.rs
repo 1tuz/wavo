@@ -450,6 +450,18 @@ pub struct Token {
   pub start_ms: u32,
 }
 
+/// A word aligned to audio by CTC Viterbi using a caller-supplied transcript.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct WordAlignment {
+  /// The original whitespace-delimited word from the supplied transcript.
+  pub word: String,
+  /// Start of the word in milliseconds from the start of the audio.
+  pub start_ms: u32,
+  /// End of the word in milliseconds from the start of the audio.
+  pub end_ms: u32,
+}
+
 /// The longest piece [`Model::transcribe_long`] cuts by default for a model without a window, in
 /// ms: Parakeet, whose time per second of audio grows past a minute (its attention is quadratic).
 const WINDOW_MS: u32 = 60_000;
@@ -714,6 +726,37 @@ impl Model {
     }
 
     Ok(transcript)
+  }
+
+  /// Force-aligns `text` to 16 kHz mono PCM with a character-vocabulary GigaAM CTC model.
+  ///
+  /// This runs the model's frame-level CTC logits and a Viterbi search constrained to the given
+  /// text. It does not transcribe audio, and it does not convert greedy token timestamps into
+  /// word timestamps. ASCII and common typographic punctuation are omitted from the alignment
+  /// target; original word spellings are returned. Digits and letters missing from the model's
+  /// character vocabulary fail explicitly. Spell numbers out before calling this method.
+  ///
+  /// The audio limit is [`max_audio_ms`](Self::max_audio_ms) (25 s on GPU/CPU, 15 s on ANE).
+  /// Returned boundaries have the model's 40 ms encoder-frame resolution. Forced alignment can
+  /// still produce a path for incorrect text; callers remain responsible for transcript quality.
+  ///
+  /// # Errors
+  ///
+  /// - [`Error::Alignment`] when the loaded model is not a character-vocabulary GigaAM CTC model,
+  ///   the transcript has unsupported symbols, or the text cannot fit the CTC frames.
+  /// - [`Error::AudioTooLong`] when the audio is longer than this model's one-pass window.
+  /// - The GPU failed: [`Error::Gpu`], [`Error::Poll`], [`Error::Readback`] or [`Error::Map`];
+  ///   or Core ML did: [`Error::NeuralEngine`].
+  pub fn align_words(&self, pcm: &[f32], text: &str) -> Result<Vec<WordAlignment>> {
+    let Family::Gigaam(model) = &self.family else {
+      return Err(Error::Alignment("model is not GigaAM CTC".into()));
+    };
+    let max_ms = self.max_audio_ms().unwrap_or(25_000);
+    let ms = (pcm.len() as u64).div_ceil(16);
+    if ms > max_ms as u64 {
+      return Err(Error::AudioTooLong { ms, max_ms });
+    }
+    model.align_words(pcm, text)
   }
 
   /// The spoken language of 16 kHz mono PCM samples in [-1, 1], as a multilingual Whisper model
