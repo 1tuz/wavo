@@ -20,24 +20,33 @@
 - 📏 Audio of any length: long recordings are split at pauses and joined back
 - 🎧 Any common format: wav, mp3, m4a, flac, ogg (Vorbis), resampled for you
 - ⚡ Runs on the GPU: Metal on a Mac, Vulkan on Linux and Windows
-- 🧠 Runs on a Mac's Neural Engine too, for Parakeet and GigaAM
+- 🧠 Runs on a Mac's Neural Engine too, for Parakeet, GigaAM and Cohere Transcribe 2 nano
 - 💻 No GPU? Every model runs on the CPU, with the same text
 - 🦀 Pure Rust library: no CMake, C++ toolchain, Python or ONNX Runtime to install
 - 📦 `pull` / `list` / `rm` models, shared with the Hugging Face cache that `hf` uses
 - 📝 Plain text, JSON with a start time for every token, or SRT subtitles
 - 🗣️ Who speaks when: `--diarize` puts a speaker on every line, up to 8 speakers
+- 🔤 Hotwords: names and jargon written as you spell them, with Parakeet, GigaAM and Qwen3-ASR
 - 🔌 `wavo serve`: a local server for apps built on OpenAI's transcription API
 - 🎬 Subtitles for your films and series as [Bazarr](https://www.bazarr.media)'s Whisper provider
 
 ## 📥 Installation
 
-Install it with [Homebrew](https://brew.sh/) on macOS (Apple Silicon) and Linux:
+Install the latest release on macOS (Apple Silicon) or Linux (x86_64, arm64) with one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vladkens/wavo/main/scripts/install.sh | sh
+```
+
+It checks the download's SHA-256 and puts `wavo` into `/usr/local/bin` if you may write there, else into `~/.local/bin`, without sudo. For another release or folder, set `WAVO_VERSION=v0.5.0` or `WAVO_INSTALL_DIR=DIR` before `sh`.
+
+Or install it with [Homebrew](https://brew.sh/) on macOS (Apple Silicon) and Linux:
 
 ```sh
 brew install vladkens/tap/wavo
 ```
 
-Or download the binary for macOS (Apple Silicon), Linux or Windows from the [latest release](https://github.com/vladkens/wavo/releases/latest) and put it into a folder on your `PATH`. Or build it with Rust, which takes a few minutes:
+On Windows, download the zip from the [latest release](https://github.com/vladkens/wavo/releases/latest) and put `wavo.exe` into a folder on your `PATH`; the same works for the macOS and Linux binaries. Or build it with Rust, which takes a few minutes:
 
 ```sh
 cargo install wavo
@@ -94,7 +103,7 @@ Without a Vulkan driver, in a VM for example, wavo falls back to DirectX 12 with
 
 ### Newest version
 
-This readme follows main, which may be ahead of the latest release. Binaries of main are in the [dev release](https://github.com/vladkens/wavo/releases/tag/dev), or build it with Rust:
+This readme follows main, which may be ahead of the latest release. Binaries of main are in the [dev release](https://github.com/vladkens/wavo/releases/tag/dev), which the install script takes with `WAVO_VERSION=dev`, or build it with Rust:
 
 ```sh
 cargo install --git https://github.com/vladkens/wavo
@@ -108,6 +117,8 @@ wavo run gigaam-v3 talk.mp3           # or with another model
 wavo run talk.wav --srt > talk.srt    # subtitles
 wavo run talk.wav --json              # text, its language and every token with its start time
 wavo run talk.wav --diarize           # Speaker 1: ... lines, also with --json and --srt
+wavo run meeting.m4a --vad            # only the speech, cut by a voice activity detector
+wavo talk.wav --hotwords @names.txt   # names and jargon as you spell them, one per line
 wavo pull gigaam-v3 whisper-turbo     # download models
 wavo list                             # downloaded models
 wavo rm gigaam-v3                     # delete one
@@ -118,13 +129,16 @@ wavo debug                            # your system, GPUs and models, to paste i
 
 - `wavo run` asks before downloading a model; `-y` skips the question.
 - Long recordings are split at pauses by themselves; `--segment SECS` sets the piece length.
+- `--vad` transcribes only the speech GigaAM's VAD finds (2.9MB): for meetings.
 - Whisper detects the language; `--language CODE` sets it.
+- `--hotwords QuirkQuid,Kubernetes` leans Parakeet and GigaAM toward these spellings.
 - Subtitles follow Netflix's style: two lines of up to 42 characters, 5/6s to 7s a cue.
 - `--diarize` tells up to 8 speakers apart with NVIDIA's Nemotron 3 Diarization (0.11GB).
 - `--device NAME` picks another GPU by part of its name or its number in `wavo devices`.
 - `--backend cpu` runs on the CPU; `--backend gpu` skips a Mac's Neural Engine.
-- On a Mac, `wavo pull` prepares Parakeet and GigaAM for the Neural Engine, once, in 15–30s.
+- On a Mac, `wavo pull` prepares Parakeet, GigaAM and `cohere-v2-nano` for the Neural Engine, once.
 - Models live in the Hugging Face cache, shared with `hf download`.
+- With `HF_TOKEN` set, downloads get an account's higher rate limit on the Hub.
 
 Without a GPU, 30s of Russian take 5.4s with `gigaam-v3` (0.34GB of memory), 7.7s with `parakeet-v3` (0.84GB) and 18s with `whisper-small` (0.56GB) on two N100 cores.
 
@@ -139,13 +153,15 @@ wavo serve whisper-turbo gigaam-v3 --port 9000   # these models, loaded up front
 wavo serve --host 0.0.0.0 --api-key KEY          # on the network, with a key
 wavo serve --unload-after 10m                    # free the memory after 10 idle minutes
 wavo serve parakeet-ultra nemotron-diarization   # also who speaks: diarized_json
+wavo serve --vad                                 # every request cut as wavo run --vad does
 
 curl -F file=@talk.mp3 -F model=whisper-1 http://127.0.0.1:8000/v1/audio/transcriptions
 ```
 
 - `model` picks any downloaded model by name, loaded on first use, without a restart.
 - A name wavo doesn't know, such as `whisper-1`, goes to the first model given.
-- `wavo --help` lists the endpoints and options.
+- `-F hotwords=QuirkQuid,Kubernetes` replaces `wavo serve --hotwords` for one request.
+- `wavo help serve` lists the endpoints and options.
 
 </details>
 
@@ -172,10 +188,15 @@ wavo works as [Bazarr](https://www.bazarr.media)'s Whisper provider: it writes s
      wavo:
    ```
 
-2. In Bazarr's providers, turn on Whisper with `http://wavo:9000` as its endpoint.
+2. In Bazarr's providers, turn on Whisper with `http://wavo:9000` as its endpoint. The name `wavo` works only on Bazarr's compose network: for wavo in another compose file, join that network, or publish port 9000 and use the host's IP.
 3. Lower Bazarr's minimum scores below Whisper's fixed 61% for episodes and 33% for movies.
+4. Keep the audio's own language in the language profile: wavo doesn't translate, so English subtitles for audio in another language fail, with `Invalid subtitle` in Bazarr's log.
 
-`parakeet-ultra` knows [25 European languages](docs/models.md); for others, serve `whisper-turbo`. Untagged audio tracks get their language from wavo too. The rest is on [Bazarr's Whisper page](https://wiki.bazarr.media/Additional-Configuration/Whisper-Provider/).
+- On first start wavo downloads `parakeet-ultra` (0.74GB) and answers Bazarr only after that.
+- `docker compose logs wavo` then says where it runs: `parakeet-ultra on Intel(R) Graphics (…)` on the GPU, `parakeet-ultra on CPU (…)` without it; so does `device` in `GET /health`.
+- A wrong or missing `group_add` runs it on the CPU, with a warning that names the right group.
+
+`parakeet-ultra` knows [25 European languages](docs/models.md); for others, serve `whisper-turbo`. Untagged audio tracks get their language from wavo too. On an Intel N100, a 25-minute episode takes 4:19 from Bazarr's search to the saved subtitles on the GPU, 5:52 on the CPU; detecting an untagged track's language takes 21s. The rest is on [Bazarr's Whisper page](https://wiki.bazarr.media/Additional-Configuration/Whisper-Provider/).
 
 ## 🧠 Models
 
@@ -183,7 +204,11 @@ wavo works as [Bazarr](https://www.bazarr.media)'s Whisper provider: it writes s
 |---|---|---:|---:|---:|---:|
 | `parakeet-ultra` (default) | 25 European | 0.74GB | 1.8 | 4.7 | 32s |
 | `gigaam-v3` | Russian | 0.27GB | – | 4.5 | 12s |
+| `gigaam-v4` | Russian, English | 0.26GB | 2.0 | 3.5 | 12s |
+| `gigaam-multilingual-v2` | 21 | 0.83GB | 1.9 | 3.0 | 28s |
 | `parakeet-v2` | English | 0.73GB | 1.7 | – | 36s |
+| `cohere-v2-nano` | 14 | 0.53GB | 1.6 | – | 35s |
+| `cohere-v2` | 14 | 2.35GB | 1.4 | – | 1.7m |
 | `whisper-turbo` | 100 | 0.89GB | 2.0 | 4.5 | 4.5m |
 | `moonshine-base` | English | 0.08GB | 3.3 | – | 22s |
 
@@ -205,7 +230,7 @@ How fast each engine gives you the text. Every engine runs the same model (Parak
 
 *5s phrase* is the whole cycle of a short recording: start the program, load the model, transcribe, exit. *Long audio* is how many times faster than real time an hour-long recording goes. *Energy* is what that hour costs on the CPU, GPU and Neural Engine, measured with [macmon](https://github.com/vladkens/macmon). ANE is Apple's Neural Engine. Measured on a MacBook Pro with an Apple M5.
 
-GigaAM, Windows, speaker diarization and the method are in [docs/benchmarks.md](docs/benchmarks.md).
+GigaAM, Cohere Transcribe, Qwen3-ASR, Windows, speaker diarization and the method are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## 📚 Library usage
 
@@ -234,7 +259,7 @@ The [API docs](https://docs.rs/wavo) have the rest: downloading models, long rec
 
 ## 🤝 Contributing
 
-Pull requests are welcome, including ones made with agents: point yours at [agents.md](agents.md). When reporting a bug, include the output of `wavo debug`: it shows the GPU wavo runs on and which of its kernels the GPU allows.
+Pull requests are welcome, including ones made with agents: point yours at [AGENTS.md](AGENTS.md). When reporting a bug, include the output of `wavo debug`: it shows the GPU wavo runs on and which of its kernels the GPU allows.
 
 <details>
 <summary>Installing a branch</summary>

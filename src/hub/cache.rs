@@ -5,7 +5,7 @@
 //! ```text
 //! <root>/models--<org>--<repo>/blobs/<etag>                 file content; LFS etag = SHA-256
 //!                             /snapshots/<commit>/<file>     -> ../../blobs/<etag>
-//!                             /refs/main                     <commit>
+//!                             /refs/main                     <commit>; hf's, wavo writes no refs
 //! <root>/.locks/models--<org>--<repo>/<etag>.lock            held while downloading
 //!                                    /wavo.lock              wavo's: held by pull and remove
 //! <root>/blobs/<xx>/<hash>                                   newer hf: content shared by repos
@@ -22,7 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Hub, Progress, RETRIES};
 use crate::{Error, Result};
@@ -32,12 +32,32 @@ const CONNECT: Duration = Duration::from_secs(15);
 /// How long a response may go without a byte, headers or body, before it counts as broken off.
 const IDLE: Duration = Duration::from_secs(30);
 
-/// What a HEAD of `resolve/main/<file>` says about the latest revision.
-struct Remote {
-  commit: String,
-  etag: String,
-  size: u64,
-  url: String,
+/// The file wavo takes: `file` of `repo` at `commit`, `size` bytes whose SHA-256 is `sha256` (its
+/// LFS oid, the etag the Hub sends for it and its blob's name).
+pub(super) struct Pin {
+  pub(super) repo: String,
+  pub(super) file: String,
+  pub(super) commit: String,
+  pub(super) sha256: String,
+  pub(super) size: u64,
+}
+
+/// A failed try, with how long the Hub asked to wait before the next one.
+#[derive(Debug)]
+struct Failed(Error, Option<Duration>);
+
+type Try<T> = std::result::Result<T, Failed>;
+
+impl From<Error> for Failed {
+  fn from(e: Error) -> Self {
+    Self(e, None)
+  }
+}
+
+impl From<io::Error> for Failed {
+  fn from(e: io::Error) -> Self {
+    Self(e.into(), None)
+  }
 }
 
 impl Hub {
@@ -65,43 +85,34 @@ impl Hub {
     dirs.map(|e| e.path()).filter(|p| p.is_dir())
   }
 
-  /// The cached file: in the snapshot `refs/main` names, else in any snapshot that has it.
-  pub(super) fn find_file(&self, repo: &str, file: &str) -> Option<PathBuf> {
-    let dir = self.folder(repo);
-    let main = fs::read_to_string(dir.join("refs/main"));
-    let main = main.ok().map(|commit| dir.join("snapshots").join(commit.trim()));
-    main.into_iter().chain(self.snapshots(repo)).map(|s| s.join(file)).find(|p| p.exists())
+  /// The pinned file in the cache: in its commit's snapshot, else in another snapshot that links
+  /// to the blob of its content. A file of any other revision doesn't count.
+  pub(super) fn find_file(&self, pin: &Pin) -> Option<PathBuf> {
+    let exact = self.folder(&pin.repo).join("snapshots").join(&pin.commit).join(&pin.file);
+    if exact.exists() {
+      return Some(exact);
+    }
+
+    let same = |p: &PathBuf| {
+      fs::read_link(p).is_ok_and(|t| t.file_name() == Some(pin.sha256.as_ref())) && p.exists()
+    };
+    self.snapshots(&pin.repo).map(|s| s.join(&pin.file)).find(same)
   }
 
-  /// Downloads the file at `main` unless that revision is cached, as huggingface_hub does. A
-  /// dropped or stalled download resumes up to `RETRIES` more times, after 1, 2 and 4 s. Returns
-  /// the repository lock still held, so that `remove` can't delete the file before the caller is
-  /// done with it.
+  /// Links the pinned file into its commit's snapshot, downloading `resolve/<commit>/<file>` first
+  /// unless its blob is cached, as huggingface_hub does for a commit, from `$HF_ENDPOINT` with
+  /// `$HF_TOKEN`. Returns the repository lock still held, so that `remove` can't delete the file
+  /// before the caller is done with it.
   pub(super) fn pull_file(
     &self,
-    repo: &str,
-    file: &str,
+    pin: &Pin,
     mut progress: impl FnMut(Progress<'_>) -> ControlFlow<()>,
   ) -> Result<(PathBuf, File)> {
-    let agent = agent(IDLE);
-    let remote = head(&agent, repo, file)?;
-    self.install(repo, file, &remote, |part| {
-      let mut retry = 0;
-      loop {
-        match download(&agent, &remote.url, part, remote.size, &mut progress) {
-          Err(e) if retry < RETRIES && transient(&e) => {
-            let done = fs::metadata(part).map_or(0, |m| m.len());
-            if progress(Progress { done, total: remote.size, retrying: Some(&e), preparing: None })
-              .is_break()
-            {
-              return Err(Error::Cancelled);
-            }
-            std::thread::sleep(Duration::from_secs(1 << retry));
-            retry += 1;
-          }
-          result => return result,
-        }
-      }
+    self.install(pin, |part| {
+      let endpoint = std::env::var("HF_ENDPOINT");
+      let endpoint = endpoint.as_deref().unwrap_or("https://huggingface.co");
+      let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
+      fetch(endpoint, token.as_deref(), pin, part, &mut progress)
     })
   }
 
@@ -112,49 +123,39 @@ impl Hub {
     crate::hold(&dir.join(format!("{name}.lock")))
   }
 
-  /// Links the file into its snapshot, `fetch`ing the blob into `<etag>.incomplete` first when it
-  /// is missing, then points `refs/main` at the snapshot. Returns the repository lock, held since
-  /// before the download.
+  /// Links the pinned file into its commit's snapshot, `fetch`ing the blob into
+  /// `<sha256>.incomplete` first when the cache lacks it; `fetch` returns the size the file must
+  /// have. `refs/` stays as it is: huggingface_hub writes a ref for a branch or tag, not for a
+  /// commit. Returns the repository lock, held since before the download.
   fn install(
     &self,
-    repo: &str,
-    file: &str,
-    remote: &Remote,
-    fetch: impl FnOnce(&Path) -> Result<()>,
+    pin: &Pin,
+    fetch: impl FnOnce(&Path) -> Result<u64>,
   ) -> Result<(PathBuf, File)> {
-    if !hex(&remote.commit, &[40]) || !hex(&remote.etag, &[40, 64]) {
-      let (commit, etag) = (&remote.commit, &remote.etag);
-      return Err(Error::Hub(format!(
-        "unexpected commit {commit:?} or etag {etag:?} from the Hub"
-      )));
+    let lock = self.lock(&pin.repo, "wavo")?;
+    let dir = self.folder(&pin.repo);
+    let pointer = dir.join("snapshots").join(&pin.commit).join(&pin.file);
+    if pointer.exists() {
+      return Ok((pointer, lock));
     }
-    let lock = self.lock(repo, "wavo")?;
-    let dir = self.folder(repo);
-    let pointer = dir.join("snapshots").join(&remote.commit).join(file);
-    if !pointer.exists() {
-      let blob = dir.join("blobs").join(&remote.etag);
-      fs::create_dir_all(blob.parent().unwrap())?;
-      fs::create_dir_all(pointer.parent().unwrap())?;
-      let _blob = self.lock(repo, &remote.etag)?; // huggingface_hub's own per-blob lock
-      if !blob.exists() {
-        let part = blob.with_file_name(format!("{}.incomplete", remote.etag));
-        fetch(&part)?;
-        let got = fs::metadata(&part)?.len();
-        if got != remote.size {
-          let size = remote.size;
-          return Err(Error::Hub(format!("{file}: downloaded {got} bytes, expected {size}")));
-        }
-        fs::rename(&part, &blob)?;
+
+    let blob = dir.join("blobs").join(&pin.sha256);
+    fs::create_dir_all(blob.parent().unwrap())?;
+    fs::create_dir_all(pointer.parent().unwrap())?;
+    let _blob = self.lock(&pin.repo, &pin.sha256)?; // huggingface_hub's own per-blob lock
+    if !blob.exists() {
+      let part = blob.with_file_name(format!("{}.incomplete", pin.sha256));
+      let size = fetch(&part)?;
+      let got = fs::metadata(&part)?.len();
+      if got != size {
+        let file = &pin.file;
+        return Err(Error::Hub(format!("{file}: downloaded {got} bytes, expected {size}")));
       }
-      link(&blob, &pointer, &remote.etag)?;
+
+      fs::rename(&part, &blob)?;
     }
-    let refs = dir.join("refs/main");
-    if fs::read_to_string(&refs).ok().as_deref() != Some(remote.commit.as_str()) {
-      fs::create_dir_all(refs.parent().unwrap())?;
-      let tmp = refs.with_file_name(format!("main.{}.tmp", std::process::id()));
-      fs::write(&tmp, &remote.commit)?;
-      fs::rename(&tmp, &refs)?;
-    }
+
+    link(&blob, &pointer, &pin.sha256)?;
     Ok((pointer, lock))
   }
 
@@ -292,7 +293,7 @@ impl Hub {
 }
 
 /// Whether `s` is lowercase hex of one of the lengths.
-fn hex(s: &str, lens: &[usize]) -> bool {
+pub(super) fn hex(s: &str, lens: &[usize]) -> bool {
   lens.contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -314,34 +315,118 @@ fn http(url: &str, e: ureq::Error) -> Error {
 /// An agent whose requests fail instead of hanging: on a connection that takes over [`CONNECT`],
 /// and on a response that sends nothing for `idle`. `timeout_per_read` restarts on every read,
 /// unlike `timeout_recv_body`, a budget for the whole body that a large file outlasts on a slow
-/// line, so a download as a whole has no time limit.
+/// line, so a download as a whole has no time limit. Error statuses come back as responses, for
+/// `check` to read a 429's headers.
 fn agent(idle: Duration) -> ureq::Agent {
   ureq::Agent::config_builder()
     .timeout_connect(Some(CONNECT))
     .timeout_recv_response(Some(idle))
     .timeout_per_read(Some(idle))
+    .http_status_as_error(false)
     .build()
     .into()
 }
 
-fn head(agent: &ureq::Agent, repo: &str, file: &str) -> Result<Remote> {
-  let endpoint = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
-  let url = format!("{}/{repo}/resolve/main/{file}", endpoint.trim_end_matches('/'));
+/// The response, or an `Http` error for an error status. A 429 brings the wait the Hub asks for:
+/// `t`, the seconds until its window resets, in `RateLimit: "resolvers";r=0;t=120`, plus 1 against
+/// rounding as huggingface_hub adds, else `Retry-After` in seconds.
+fn check(
+  url: &str,
+  resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Try<ureq::http::Response<ureq::Body>> {
+  let resp = resp.map_err(|e| http(url, e))?;
+  let status = resp.status().as_u16();
+  if status < 400 {
+    return Ok(resp);
+  }
+
+  let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
+  let reset = header("ratelimit")
+    .and_then(|v| v.split(';').find_map(|p| p.trim().strip_prefix("t=")?.parse::<u64>().ok()));
+  let wait = reset.map(|t| t + 1).or_else(|| header("retry-after")?.trim().parse().ok());
+  let wait = wait.filter(|_| status == 429);
+  let mut message = format!("http status: {status}");
+  if let Some(s) = wait {
+    message += &format!(", rate limited for {s} s");
+  }
+
+  let e = Error::Http { url: url.into(), status: Some(status), message };
+  Err(Failed(e, wait.map(Duration::from_secs)))
+}
+
+/// Downloads the pinned file from the Hub at `endpoint` into `part`, and returns its size. A try
+/// that fails on the network, or a dropped or stalled download, goes again up to `RETRIES` more
+/// times, after 1, 2 and 4 s, or after the wait a 429 asks for; `progress` hears about every
+/// second of a wait, so that a cancel lands during it.
+fn fetch(
+  endpoint: &str,
+  token: Option<&str>,
+  pin: &Pin,
+  part: &Path,
+  progress: &mut impl FnMut(Progress<'_>) -> ControlFlow<()>,
+) -> Result<u64> {
+  let agent = agent(IDLE);
+  let mut retry = 0;
+  loop {
+    let tried = head(&agent, endpoint, token, pin)
+      .and_then(|(url, size)| download(&agent, &url, part, size, &mut *progress).map(|()| size));
+    let (e, wait) = match tried {
+      Err(Failed(e, wait)) if retry < RETRIES && transient(&e) => (e, wait),
+      tried => return tried.map_err(|f| f.0),
+    };
+
+    let done = fs::metadata(part).map_or(0, |m| m.len());
+    let at = Progress { done, total: pin.size, retrying: Some(&e), waiting: None, preparing: None };
+    if progress(at).is_break() {
+      return Err(Error::Cancelled);
+    }
+
+    let (wait, start) = (wait.unwrap_or(Duration::from_secs(1 << retry)), Instant::now());
+    while let Some(left) = wait.checked_sub(start.elapsed()) {
+      std::thread::sleep(left.min(Duration::from_secs(1)));
+      let waiting = Some(wait.saturating_sub(start.elapsed()));
+      if progress(Progress { retrying: None, waiting, ..at }).is_break() {
+        return Err(Error::Cancelled);
+      }
+    }
+
+    retry += 1;
+  }
+}
+
+/// Where to download the pinned file from, and its size: a HEAD of `resolve/<commit>/<file>` at
+/// the Hub's `endpoint`, whose commit and etag must be the pinned ones. The user's `token` goes
+/// only here, to the Hub, not to the CDN it redirects to: an account's rate limit is higher than
+/// an IP's.
+fn head(agent: &ureq::Agent, endpoint: &str, token: Option<&str>, pin: &Pin) -> Try<(String, u64)> {
+  let Pin { repo, file, commit: pinned, sha256, .. } = pin;
+  let url = format!("{}/{repo}/resolve/{pinned}/{file}", endpoint.trim_end_matches('/'));
   let req = agent.head(&url).config().max_redirects(0).build();
-  let resp = req.header("Accept-Encoding", "identity").call();
-  let resp = resp.map_err(|e| http(&url, e))?;
+  let req = req.header("Accept-Encoding", "identity");
+  let req = match token {
+    Some(t) => req.header("Authorization", format!("Bearer {t}")),
+    None => req,
+  };
+  let resp = check(&url, req.call())?;
   let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
   let missing = |what: &str| Error::Hub(format!("{url}: no {what}"));
   // A redirect's Content-Length is its own body's; X-Linked-Size is the file's.
   let length = header("content-length").filter(|_| resp.status() == 200);
   let size = header("x-linked-size").or(length);
+  let size = size.and_then(|s| s.parse().ok()).ok_or_else(|| missing("file size"))?;
   let etag = header("x-linked-etag").or_else(|| header("etag")).ok_or_else(|| missing("ETag"))?;
-  Ok(Remote {
-    commit: header("x-repo-commit").ok_or_else(|| missing("X-Repo-Commit"))?.into(),
-    etag: etag.trim_start_matches("W/").trim_matches('"').into(),
-    size: size.and_then(|s| s.parse().ok()).ok_or_else(|| missing("file size"))?,
-    url: header("location").filter(|l| l.starts_with("http")).unwrap_or(&url).into(),
-  })
+  let etag = etag.trim_start_matches("W/").trim_matches('"');
+  let commit = header("x-repo-commit").ok_or_else(|| missing("X-Repo-Commit"))?;
+  if commit != pinned || etag != sha256 {
+    return Err(
+      Error::Hub(format!(
+        "{url}: commit {commit} with ETag {etag}, not the pinned {pinned} with {sha256}"
+      ))
+      .into(),
+    );
+  }
+
+  Ok((header("location").filter(|l| l.starts_with("http")).unwrap_or(&url).into(), size))
 }
 
 /// Continues `part` from where an interrupted pull stopped, calling `progress` before every chunk.
@@ -351,20 +436,20 @@ fn download(
   part: &Path,
   size: u64,
   progress: &mut impl FnMut(Progress<'_>) -> ControlFlow<()>,
-) -> Result<()> {
+) -> Try<()> {
   // Write access, not append: on Windows an append-only handle can't be truncated.
   let mut out = OpenOptions::new().create(true).truncate(false).write(true).open(part)?;
   let have = out.metadata()?.len();
   let Some(mut done) = resume_at(have, size) else { return Ok(()) };
   let resp = agent.get(url).header("Range", format!("bytes={done}-")).call();
-  let resp = resp.map_err(|e| http(url, e))?;
+  let resp = check(url, resp)?;
   // A server that ignores Range answers 200 with the whole file.
   if resp.status() != 206 || done != have {
     out.set_len(0)?;
     done = 0;
   }
   out.seek(SeekFrom::Start(done))?;
-  copy(resp.into_body().into_reader(), &mut out, done, size, url, progress)
+  Ok(copy(resp.into_body().into_reader(), &mut out, done, size, url, progress)?)
 }
 
 /// Where a download continues a part of `have` bytes: `None` when it is complete (cancelled after
@@ -386,7 +471,8 @@ fn copy(
   let mut buf = vec![0; 1 << 16];
   let broke = |message| Error::Http { url: url.into(), status: None, message };
   loop {
-    if progress(Progress { done, total: size, retrying: None, preparing: None }).is_break() {
+    let at = Progress { done, total: size, retrying: None, waiting: None, preparing: None };
+    if progress(at).is_break() {
       return Err(Error::Cancelled);
     }
     let n = match body.read(&mut buf) {
@@ -403,12 +489,12 @@ fn copy(
   }
 }
 
-/// Whether a failed download may get further on another try: not after an HTTP 4xx or a disk
-/// error.
+/// Whether a failed download may get further on another try: not after an HTTP 4xx other than
+/// 429 (rate limited) or a disk error.
 fn transient(e: &Error) -> bool {
   use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, StorageFull};
   match e {
-    Error::Http { status, .. } => status.is_none_or(|code| code >= 500),
+    Error::Http { status, .. } => status.is_none_or(|code| code == 429 || code >= 500),
     Error::Io(e) => !matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem | StorageFull),
     _ => false,
   }
@@ -436,13 +522,19 @@ mod tests {
     Hub::at(root)
   }
 
-  fn remote(commit: char, etag: char, size: u64) -> Remote {
-    let (commit, etag) = (commit.to_string().repeat(40), etag.to_string().repeat(64));
-    Remote { commit, etag, size, url: String::new() }
+  /// `file` of `repo` pinned to the commit of 40 `commit`s, its content's SHA-256 64 `sha256`s.
+  fn pin(repo: &str, file: &str, commit: char, sha256: char) -> Pin {
+    let (commit, sha256) = (commit.to_string().repeat(40), sha256.to_string().repeat(64));
+    Pin { repo: repo.into(), file: file.into(), commit, sha256, size: 5 }
   }
 
-  fn write(text: &'static str) -> impl FnOnce(&Path) -> Result<()> {
-    move |part| Ok(fs::write(part, text)?)
+  /// A download of `text`, complete.
+  fn write(text: &'static str) -> impl FnOnce(&Path) -> Result<u64> {
+    move |part| Ok(fs::write(part, text).map(|()| text.len() as u64)?)
+  }
+
+  fn fail(_: &Path) -> Result<u64> {
+    panic!("downloaded again")
   }
 
   #[test]
@@ -472,7 +564,7 @@ mod tests {
   #[test]
   fn retries_only_what_may_pass() {
     let status = |code| http("u", ureq::Error::StatusCode(code));
-    assert!(transient(&status(503)) && !transient(&status(404)));
+    assert!(transient(&status(503)) && transient(&status(429)) && !transient(&status(404)));
     assert!(transient(&http("u", ureq::Error::Io(io::ErrorKind::ConnectionReset.into()))));
     assert!(transient(&http("u", ureq::Error::Timeout(ureq::Timeout::Connect))));
     let broke = Error::Http { url: "u".into(), status: None, message: "interrupted".into() };
@@ -508,54 +600,35 @@ mod tests {
   fn install_writes_the_spec_layout() {
     let hub = temp("install");
     let dir = hub.root.join("models--org--m-gguf");
-    let a = remote('a', '1', 5);
-    let path = hub.install("org/m-gguf", "m.gguf", &a, write("hello")).unwrap().0;
+    let a = pin("org/m-gguf", "m.gguf", 'a', '1');
+    let path = hub.install(&a, write("hello")).unwrap().0;
     assert_eq!(path, dir.join("snapshots").join(&a.commit).join("m.gguf"));
-    assert_eq!(fs::read_link(&path).unwrap(), Path::new("../../blobs").join(&a.etag));
+    assert_eq!(fs::read_link(&path).unwrap(), Path::new("../../blobs").join(&a.sha256));
     assert_eq!(fs::read_to_string(&path).unwrap(), "hello");
-    assert_eq!(fs::read_to_string(dir.join("refs/main")).unwrap(), a.commit);
+    assert!(!dir.join("refs").exists(), "huggingface_hub writes no ref for a commit");
     let locks = hub.root.join(".locks/models--org--m-gguf");
-    assert!(locks.join(format!("{}.lock", a.etag)).is_file() && locks.join("wavo.lock").is_file());
-    assert_eq!(hub.find_file("org/m-gguf", "m.gguf").as_ref(), Some(&path));
+    assert!(
+      locks.join(format!("{}.lock", a.sha256)).is_file() && locks.join("wavo.lock").is_file()
+    );
+    assert_eq!(hub.find_file(&a).as_ref(), Some(&path));
 
-    // A cached revision and a new revision of the same content download nothing.
-    let fail = |_: &Path| -> Result<()> { panic!("downloaded again") };
-    assert_eq!(hub.install("org/m-gguf", "m.gguf", &a, fail).unwrap().0, path);
-    let b = remote('b', '1', 5);
-    let path = hub.install("org/m-gguf", "m.gguf", &b, fail).unwrap().0;
-    assert_eq!(fs::read_to_string(dir.join("refs/main")).unwrap(), b.commit);
-    assert_eq!(hub.find_file("org/m-gguf", "m.gguf"), Some(path));
+    // The pinned revision cached, or another one of the same content, downloads nothing.
+    assert_eq!(hub.install(&a, fail).unwrap().0, path);
+    let b = pin("org/m-gguf", "m.gguf", 'b', '1');
+    let path = hub.install(&b, fail).unwrap().0;
+    assert_eq!(path, dir.join("snapshots").join(&b.commit).join("m.gguf"));
+    assert_eq!(hub.find_file(&b), Some(path));
 
     // A short or cancelled download fails and stays for the next pull to resume.
-    let c = remote('c', '3', 10);
-    assert!(hub.install("org/m-gguf", "m.gguf", &c, write("short")).is_err());
-    let part = dir.join("blobs").join(format!("{}.incomplete", c.etag));
+    let c = pin("org/m-gguf", "m.gguf", 'c', '3');
+    let short = |part: &Path| -> Result<u64> { Ok(fs::write(part, "short").map(|()| 10)?) };
+    assert!(hub.install(&c, short).is_err());
+    let part = dir.join("blobs").join(format!("{}.incomplete", c.sha256));
     assert_eq!(fs::read_to_string(&part).unwrap(), "short");
-    let cancel = |_: &Path| -> Result<()> { Err(Error::Cancelled) };
-    assert!(matches!(hub.install("org/m-gguf", "m.gguf", &c, cancel), Err(Error::Cancelled)));
+    let cancel = |_: &Path| -> Result<u64> { Err(Error::Cancelled) };
+    assert!(matches!(hub.install(&c, cancel), Err(Error::Cancelled)));
     assert_eq!(fs::read_to_string(&part).unwrap(), "short");
-    assert_eq!(fs::read_to_string(dir.join("refs/main")).unwrap(), b.commit);
-    fs::remove_dir_all(&hub.root).unwrap();
-  }
-
-  #[test]
-  fn install_takes_only_hex_ids() {
-    let hub = temp("ids");
-    let ok = remote('a', '1', 5);
-    for (commit, etag) in [
-      ("../../x", ok.etag.as_str()),
-      (&ok.commit[..39], &ok.etag),
-      (&"A".repeat(40), &ok.etag),
-      (&ok.commit, "../blobs/x"),
-      (&ok.commit, &ok.etag[..63]),
-      (&ok.commit, "\"0123\""),
-    ] {
-      let r = Remote { commit: commit.into(), etag: etag.into(), size: 5, url: String::new() };
-      assert!(hub.install("org/m", "m.gguf", &r, write("hello")).is_err(), "{commit} {etag}");
-    }
-    assert!(!hub.root.exists(), "nothing written");
-    let sha1 = Remote { etag: "f".repeat(40), ..ok };
-    assert!(hub.install("org/m", "m.gguf", &sha1, write("hello")).is_ok());
+    assert_eq!(hub.find_file(&c), None);
     fs::remove_dir_all(&hub.root).unwrap();
   }
 
@@ -563,7 +636,7 @@ mod tests {
   #[test]
   fn remove_waits_for_the_repo_lock() {
     let hub = temp("lock");
-    hub.install("org/m", "m.gguf", &remote('a', '1', 5), write("hello")).unwrap();
+    hub.install(&pin("org/m", "m.gguf", 'a', '1'), write("hello")).unwrap();
     let lock = hub.lock("org/m", "wavo").unwrap();
     std::thread::scope(|s| {
       let (tx, rx) = std::sync::mpsc::channel();
@@ -578,21 +651,32 @@ mod tests {
 
   #[cfg(unix)]
   #[test]
-  fn find_prefers_refs_main() {
+  fn find_takes_only_the_pinned_file() {
     let hub = temp("find");
-    let snapshots = hub.folder("org/m").join("snapshots");
-    assert_eq!(hub.find_file("org/m", "m.gguf"), None);
-    for s in ["x", "y"] {
-      fs::create_dir_all(snapshots.join(s)).unwrap();
-      fs::write(snapshots.join(s).join("m.gguf"), s).unwrap();
-    }
-    std::os::unix::fs::symlink("../../blobs/gone", snapshots.join("x/n.gguf")).unwrap();
-    assert_eq!(hub.find_file("org/m", "n.gguf"), None);
-    fs::create_dir_all(hub.folder("org/m").join("refs")).unwrap();
-    fs::write(hub.folder("org/m").join("refs/main"), "y").unwrap();
-    assert_eq!(hub.find_file("org/m", "m.gguf"), Some(snapshots.join("y/m.gguf")));
-    fs::write(hub.folder("org/m").join("refs/main"), "z").unwrap();
-    assert!(hub.find_file("org/m", "m.gguf").is_some());
+    let dir = hub.folder("org/m");
+    let p = pin("org/m", "m.gguf", 'p', '1');
+    assert_eq!(hub.find_file(&p), None);
+
+    // A newer revision that refs/main names, as `hf download` leaves it, and a file of an unknown
+    // one, as huggingface_hub moves it into a snapshot where symlinks are unavailable.
+    hub.install(&pin("org/m", "m.gguf", 'n', '2'), write("newer")).unwrap();
+    fs::create_dir_all(dir.join("refs")).unwrap();
+    fs::write(dir.join("refs/main"), "n".repeat(40)).unwrap();
+    let moved = dir.join("snapshots/x/m.gguf");
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::write(&moved, "older").unwrap();
+    assert_eq!(hub.find_file(&p), None);
+
+    // The pinned content in another commit's snapshot counts; then the pinned commit's own.
+    let other = hub.install(&pin("org/m", "m.gguf", 'o', '1'), write("pinned")).unwrap().0;
+    assert_eq!(hub.find_file(&p), Some(other));
+    let path = hub.install(&p, fail).unwrap().0;
+    assert_eq!(hub.find_file(&p), Some(path));
+    assert_eq!(fs::read_to_string(dir.join("refs/main")).unwrap(), "n".repeat(40));
+
+    // A link to a blob that is gone doesn't.
+    fs::remove_file(dir.join("blobs").join(&p.sha256)).unwrap();
+    assert_eq!(hub.find_file(&p), None);
     fs::remove_dir_all(&hub.root).unwrap();
   }
 
@@ -601,12 +685,15 @@ mod tests {
   fn find_and_remove_by_name() {
     let hub = temp("names");
     let m = super::super::lookup("gigaam-v3").unwrap();
-    hub.install(&m.repo(), &m.file(), &remote('a', '1', 5), write("hello")).unwrap();
+    let newer = Pin { commit: "f".repeat(40), sha256: "f".repeat(64), ..m.pin() };
+    hub.install(&newer, write("newer")).unwrap();
+    assert_eq!(hub.find("gigaam-v3"), None, "not the pinned revision");
+    hub.install(&m.pin(), write("hello")).unwrap();
     let path = hub.find("gigaam-v3-e2e-rnnt").unwrap();
     assert!(path.starts_with(hub.root.join("models--handy-computer--gigaam-v3-e2e-rnnt-gguf")));
     assert_eq!(hub.resolve("gigaam-v3").unwrap(), path);
     assert_eq!(hub.downloaded(), vec![(m, path)]);
-    assert_eq!(hub.remove("gigaam-v3").unwrap(), Some(5));
+    assert_eq!(hub.remove("gigaam-v3").unwrap(), Some(10), "every revision goes");
     assert_eq!((hub.find("gigaam-v3"), hub.remove("gigaam-v3").unwrap()), (None, None));
     fs::remove_dir_all(&hub.root).unwrap();
   }
@@ -616,22 +703,27 @@ mod tests {
   fn remove_keeps_other_files() {
     let hub = temp("remove");
     let dir = hub.folder("org/m");
-    hub.install("org/m", "m.gguf", &remote('a', '1', 5), write("hello")).unwrap();
-    hub.install("org/m", "other.gguf", &remote('a', '2', 3), write("abc")).unwrap();
-    hub.install("org/m", "m.gguf", &remote('b', '1', 5), write("hello")).unwrap();
+    hub.install(&pin("org/m", "m.gguf", 'a', '1'), write("hello")).unwrap();
+    hub.install(&pin("org/m", "other.gguf", 'a', '2'), write("abc")).unwrap();
+    hub.install(&pin("org/m", "m.gguf", 'b', '1'), write("hello")).unwrap();
+    fs::create_dir_all(dir.join("refs")).unwrap();
+    fs::write(dir.join("refs/main"), "b".repeat(40)).unwrap(); // as `hf download` leaves it
     assert_eq!(hub.remove_file("org/m", "m.gguf").unwrap(), Some(5));
-    assert_eq!(hub.find_file("org/m", "m.gguf"), None);
+    assert_eq!(hub.find_file(&pin("org/m", "m.gguf", 'a', '1')), None);
     assert!(!dir.join("blobs").join("1".repeat(64)).exists());
     assert!(!dir.join("snapshots").join("b".repeat(40)).exists());
     assert!(!dir.join("refs/main").exists(), "refs/main named the removed snapshot");
-    assert!(hub.find_file("org/m", "other.gguf").is_some());
+    assert!(hub.find_file(&pin("org/m", "other.gguf", 'a', '2')).is_some());
     assert_eq!(hub.remove_file("org/m", "m.gguf").unwrap(), None);
 
     // Two names with the same content share a blob: it goes with the last of them.
-    hub.install("org/m", "x.gguf", &remote('c', '4', 4), write("four")).unwrap();
-    hub.install("org/m", "y.gguf", &remote('c', '4', 4), write("four")).unwrap();
+    hub.install(&pin("org/m", "x.gguf", 'c', '4'), write("four")).unwrap();
+    hub.install(&pin("org/m", "y.gguf", 'c', '4'), write("four")).unwrap();
     assert_eq!(hub.remove_file("org/m", "x.gguf").unwrap(), Some(0));
-    assert_eq!(fs::read_to_string(hub.find_file("org/m", "y.gguf").unwrap()).unwrap(), "four");
+    assert_eq!(
+      fs::read_to_string(hub.find_file(&pin("org/m", "y.gguf", 'c', '4')).unwrap()).unwrap(),
+      "four"
+    );
     assert_eq!(hub.remove_file("org/m", "y.gguf").unwrap(), Some(4));
     assert!(!dir.join("blobs").join("4".repeat(64)).exists());
     assert_eq!(hub.remove_file("org/m", "other.gguf").unwrap(), Some(3));
@@ -651,7 +743,7 @@ mod tests {
     text: &'static str,
     listed: bool,
   ) -> PathBuf {
-    let r = remote('a', etag, text.len() as u64);
+    let r = pin(repo, file, 'a', etag);
     let hash = format!("ab{}", etag.to_string().repeat(62));
     let store = hub.root.join("blobs/ab").join(&hash);
     fs::create_dir_all(store.parent().unwrap()).unwrap();
@@ -659,14 +751,14 @@ mod tests {
     fs::write(&store, text).unwrap();
     let blobs = hub.folder(repo).join("blobs");
     fs::create_dir_all(&blobs).unwrap();
-    std::os::unix::fs::symlink(format!("../../blobs/ab/{hash}"), blobs.join(&r.etag)).unwrap();
+    std::os::unix::fs::symlink(format!("../../blobs/ab/{hash}"), blobs.join(&r.sha256)).unwrap();
     if listed {
       let refs = store.with_file_name(format!("{hash}.refs"));
       let mut refs = OpenOptions::new().create(true).append(true).open(refs).unwrap();
       let folder = hub.folder(repo).file_name().unwrap().to_str().unwrap().to_owned();
-      writeln!(refs, "{folder}/blobs/{}", r.etag).unwrap();
+      writeln!(refs, "{folder}/blobs/{}", r.sha256).unwrap();
     }
-    let path = hub.install(repo, file, &r, write("")).unwrap().0;
+    let path = hub.install(&r, fail).unwrap().0;
     assert_eq!(fs::read_to_string(path).unwrap(), text);
     store
   }
@@ -695,7 +787,10 @@ mod tests {
     share(&hub, "org/n", "n.gguf", '1', "hello", true);
     assert_eq!(hub.remove_file("org/m", "m.gguf").unwrap(), Some(0));
     assert!(store.exists() && !hub.folder("org/m").exists());
-    assert_eq!(fs::read_to_string(hub.find_file("org/n", "n.gguf").unwrap()).unwrap(), "hello");
+    assert_eq!(
+      fs::read_to_string(hub.find_file(&pin("org/n", "n.gguf", 'a', '1')).unwrap()).unwrap(),
+      "hello"
+    );
     assert_eq!(hub.remove_file("org/n", "n.gguf").unwrap(), Some(5));
     assert!(!store.exists());
 
@@ -703,7 +798,10 @@ mod tests {
     let store = share(&hub, "org/m", "m.gguf", '1', "hello", true);
     share(&hub, "org/n", "n.gguf", '1', "hello", false);
     assert_eq!(hub.remove_file("org/m", "m.gguf").unwrap(), Some(0));
-    assert_eq!(fs::read_to_string(hub.find_file("org/n", "n.gguf").unwrap()).unwrap(), "hello");
+    assert_eq!(
+      fs::read_to_string(hub.find_file(&pin("org/n", "n.gguf", 'a', '1')).unwrap()).unwrap(),
+      "hello"
+    );
     assert!(store.exists());
     fs::remove_dir_all(&hub.root).unwrap();
   }
@@ -738,14 +836,20 @@ mod tests {
     let kept = share(&hub, "org/m", "x.gguf", '1', "hello", true);
     share(&hub, "org/n", "x.gguf", '1', "hello", true);
     let gone = share(&hub, "org/m", "y.gguf", '2', "four", true);
-    hub.install("org/m", "z.gguf", &remote('a', '3', 3), write("abc")).unwrap();
+    hub.install(&pin("org/m", "z.gguf", 'a', '3'), write("abc")).unwrap();
     assert_eq!(hub.remove_file("org/m", "x.gguf").unwrap(), Some(0));
     assert_eq!(hub.remove_file("org/m", "y.gguf").unwrap(), Some(4));
     assert!(kept.exists() && !gone.exists());
-    assert_eq!(fs::read_to_string(hub.find_file("org/m", "z.gguf").unwrap()).unwrap(), "abc");
+    assert_eq!(
+      fs::read_to_string(hub.find_file(&pin("org/m", "z.gguf", 'a', '3')).unwrap()).unwrap(),
+      "abc"
+    );
     assert_eq!(hub.remove_file("org/m", "z.gguf").unwrap(), Some(3));
     assert!(!hub.folder("org/m").exists());
-    assert_eq!(fs::read_to_string(hub.find_file("org/n", "x.gguf").unwrap()).unwrap(), "hello");
+    assert_eq!(
+      fs::read_to_string(hub.find_file(&pin("org/n", "x.gguf", 'a', '1')).unwrap()).unwrap(),
+      "hello"
+    );
     fs::remove_dir_all(&hub.root).unwrap();
   }
 
@@ -782,6 +886,103 @@ mod tests {
     url
   }
 
+  /// Answers one request with `status` and `headers`, as the Hub answers a HEAD of a file in a
+  /// repository (302 to its CDN): the Hub's endpoint, and the request's lines.
+  fn hub_once(
+    status: &'static str,
+    headers: String,
+  ) -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (endpoint, (tx, rx)) =
+      (format!("http://{}", listener.local_addr().unwrap()), std::sync::mpsc::channel());
+    std::thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      let lines = BufReader::new(stream.try_clone().unwrap()).lines().map(|l| l.unwrap());
+      let request: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+      tx.send(request.join("\n")).unwrap();
+      let reply = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\n\r\n");
+      stream.write_all(reply.as_bytes()).unwrap();
+    });
+    (endpoint, rx)
+  }
+
+  #[test]
+  fn head_takes_only_the_pinned_file() {
+    let p = pin("org/m", "m.gguf", 'a', '1');
+    let head = |commit: &str, etag: &str| {
+      let headers = format!("X-Repo-Commit: {commit}\r\nX-Linked-Etag: \"{etag}\"\r\n");
+      let headers = headers + "X-Linked-Size: 5\r\nLocation: https://cdn/b\r\n";
+      let (endpoint, request) = hub_once("302 Found", headers);
+      let got = head(&agent(Duration::from_secs(5)), &endpoint, None, &p);
+      let request = request.recv().unwrap().to_lowercase();
+      assert!(request.starts_with(&format!("head /org/m/resolve/{}/m.gguf ", p.commit)));
+      assert!(!request.contains("authorization"), "no token, no header");
+      got
+    };
+    assert_eq!(head(&p.commit, &p.sha256).unwrap(), ("https://cdn/b".into(), 5));
+    let hub = |got: Try<_>| matches!(got, Err(Failed(Error::Hub(_), None)));
+    assert!(hub(head(&p.commit, &"2".repeat(64))), "another content");
+    assert!(hub(head(&"b".repeat(40), &p.sha256)), "another commit");
+  }
+
+  #[test]
+  fn head_sends_the_token_and_waits_out_a_429() {
+    let p = pin("org/m", "m.gguf", 'a', '1');
+    let limit = "RateLimit: \"resolvers\";r=0;t=120\r\n".into();
+    let (endpoint, request) = hub_once("429 Too Many Requests", limit);
+    let got = head(&agent(Duration::from_secs(5)), &endpoint, Some("hf_x"), &p);
+    assert!(request.recv().unwrap().to_lowercase().contains("\nauthorization: bearer hf_x"));
+    let Err(Failed(e, wait)) = got else { panic!("a 429 passed") };
+    assert!(matches!(e, Error::Http { status: Some(429), .. }) && transient(&e), "{e}");
+    assert!(e.to_string().ends_with("http status: 429, rate limited for 121 s"), "{e}");
+    assert_eq!(wait, Some(Duration::from_secs(121)));
+  }
+
+  #[test]
+  fn a_cancel_lands_during_the_wait() {
+    let p = pin("org/m", "m.gguf", 'a', '1');
+    let limit = "RateLimit: \"resolvers\";r=0;t=60\r\n".into();
+    let (endpoint, _request) = hub_once("429 Too Many Requests", limit);
+    let part = std::env::temp_dir().join(format!("wavo-{}-wait.incomplete", std::process::id()));
+    let (start, mut calls) = (Instant::now(), Vec::new());
+    let got = fetch(&endpoint, None, &p, &part, &mut |p: Progress<'_>| {
+      calls.push((p.retrying.map(|e| e.to_string()), p.waiting, p.total));
+      if calls.len() < 2 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    });
+    assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
+    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    let (retrying, waiting, total) = &calls[0];
+    assert!(retrying.as_ref().unwrap().ends_with("rate limited for 61 s"));
+    assert_eq!((waiting, total), (&None, &5));
+    let left = calls[1].1.unwrap();
+    assert!(calls[1].0.is_none() && left < Duration::from_secs(61) && left > Duration::ZERO);
+  }
+
+  #[test]
+  fn waits_only_as_a_429_asks() {
+    let wait = |status: u16, header: Option<(&str, &str)>| {
+      let mut resp = ureq::http::Response::builder().status(status);
+      if let Some((k, v)) = header {
+        resp = resp.header(k, v);
+      }
+
+      match check("u", Ok(resp.body(ureq::Body::builder().data("")).unwrap())) {
+        Ok(_) => None,
+        Err(Failed(e, wait)) => Some((e.to_string(), wait.map(|w| w.as_secs()))),
+      }
+    };
+    let after = Some(("Retry-After", "30"));
+    assert_eq!(wait(302, after), None);
+    assert_eq!(
+      wait(429, after),
+      Some(("u: http status: 429, rate limited for 30 s".into(), Some(30)))
+    );
+    assert_eq!(wait(429, None), Some(("u: http status: 429".into(), None)), "the backoff then");
+    assert_eq!(wait(503, after), Some(("u: http status: 503".into(), None)));
+    assert_eq!(wait(404, None), Some(("u: http status: 404".into(), None)));
+  }
+
   #[test]
   fn download_resumes_or_restarts() {
     let hub = temp("download");
@@ -803,7 +1004,7 @@ mod tests {
     // A body that stops coming fails after the idle time, and the retry continues from there.
     fs::write(&part, b"hello").unwrap();
     let start = std::time::Instant::now();
-    let stalled = get(true, Some(2)).unwrap_err();
+    let stalled = get(true, Some(2)).unwrap_err().0;
     assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
     assert!(transient(&stalled), "a stall is retried: {stalled}");
     assert_eq!(fs::read(&part).unwrap(), b"hello, ");

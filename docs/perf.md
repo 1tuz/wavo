@@ -70,14 +70,28 @@ caches, and the `<s>` step. The decoder is Whisper's step on the GPU with SwiGLU
 k, ending in an argmax, so a token reads back 4 bytes; EOS, the 194-position cap and the
 repetition guard run on the CPU.
 
+**Qwen3-ASR.** Whisper's CPU log-mel over the audio's own length; one submission (one per layer
+on the portable path) holds the encoder (per group of 4 chunks of 100 frames the three convs as
+im2col with PyTorch's transposed taps and GEMM with GELU, flattened onto the chunk's positions,
+then the shared pre-LN blocks with flash attention over all rows and the projection to the LM's
+width straight into the LM's rows), the prompt after its prefix as one causal pass of
+`audio + suffix − 1` rows (GEMMs, q/k head RMS norms with NeoX rotary, rows packed into the F16
+cache, `attend_rows` in groups whose scratch fits 64 MB) and 4 decoder steps (gemv, `attend`, the
+tied head, argmax). The prefix's K/V stay in the cache across calls until hotwords change it. The
+repetition guard and the budget run on the CPU.
+
 **Neural Engine (Parakeet, GigaAM).** `Model::prepare` writes the encoder (subsampling, blocks,
 head projection) as one Core ML ML Program (`src/ane/`, opset CoreML8) over a fixed 15 s window:
 Q8_0 linear weights re-quantized to int8 with an F16 scale per output row
 (`constexpr_blockwise_shift_scale`), the rest F16, relative positions projected on the CPU into a
-constant per block, BatchNorm folded into the depthwise conv. Per call the CPU mel (padded with
-zeros to the window, F16), per-stage frame masks and an additive key mask go in, the head's
-projection `[t][width]` in F16 comes out, and the decoders run as on the GPU path. The system
-compiles the program for the ANE at the first load per program (10–30 s) and caches it.
+constant per block, BatchNorm folded into the depthwise conv, SiLU as `x·(½ + ½·tanh(x/2))` for
+GigaAM and Core ML's `silu` for Parakeet. Per call the CPU mel (padded with zeros to the window,
+F16), per-stage frame masks and an additive key mask go in, the head's projection `[t][width]` in
+F16 comes out, and the decoders run as on the GPU path. The system compiles the program for the
+ANE at the first load per program (10–30 s) and caches it. GigaAM's Zapformer (v4,
+Multilingual-v2) is such a program too, with a frame mask, a key mask and the conv module's mean
+row per stack rate, RMS norm as `layer_norm` of `[8x, −8x]`, and F16 weights where the program
+stays under ~1 GiB (v4's 0.46 GB, not Multilingual-v2's 1.4 GB, which is int8 at 0.75 GB).
 
 ## Not tried yet
 
@@ -133,7 +147,35 @@ wait on a thread); starting the device while the GGUF header is read (≤ 3 ms l
 (RTX 4060) the Vulkan instance takes ~110 ms of Parakeet V3's ~296 ms load and the device ~35:
 reading the weights into memory meanwhile would hide part of it, at the cost of a copy and the
 weights' size in RAM. Whisper's and Moonshine's first call still compiles the decoder pipelines
-(first − warm: whisper-tiny ~5, moonshine-tiny ~12 ms on the RTX 4060).
+(first − warm: whisper-tiny ~5, moonshine-tiny ~12 ms on the RTX 4060). transcribe.cpp 0.6.0 maps
+the GGUF and wraps it as Metal buffers without a copy, so its load skips the upload and its peak
+footprint leaves the weights out: on the Cohere 2B (2.35 GB, M5) wavo's load + first call on `jfk`
+is ~393 vs ~339 ms (the upload ~115 ms on 48 threads, the first pass ~33 ms over warm, likely the
+GPU's first touch of the weights), footprint 2279 vs 186 MiB (2419 with `--no-mmap`). wgpu has no
+buffer over host memory, so it needs Metal interop.
+
+Cohere: the portable flash kernel for heads over 64 dims (96, 160): without Apple's 8×8 kernel
+the encoder runs scores, softmax and values, which took ~70 of the nano's 135 ms encoder on 32.5 s
+on the M5 before that kernel; the prompt's first 5 tokens run as 5 decoder steps in the first
+pass (~6 of its 47 ms on the M2's 5 s clip): as one step over 5 rows they would read the weights
+once; the first call (M2 5 s clip: ~14 ms over warm, the reference's ~6).
+
+Qwen3-ASR (M5, against transcribe.cpp 0.6.0, 2026-12-11): the prompt's rows run through the
+tensor GEMM, whose grid at small M is n/64 workgroups (FFN down 16 on the 0.6B, 32 on the 1.7B):
+a pass of the 9-row prefix took 40 ms on the 1.7B against 16–20 for a gemv step over the same
+weights, and the 158 rows of `jfk` 92 ms; this is the gap left on `jfk` (1.7B 665 vs 623 ms).
+Split-K or a 16-row tile at small M would help every model's short clips. The prompt's attention
+(a workgroup per row, head and 256 keys) took ~70 of the 0.6B's ~165 ms prompt on `dots`: a
+flash kernel over a tile of rows would read each key once per tile. A step is ~6.7 ms on the 0.6B
+against ~4 to read its 0.63 GB of weights at 153 GB/s; 12 dispatches per layer.
+
+On the M2 (`matrix8`, 2026-12-12) the gap is wider: `scripts/speed.py`'s 5 s clip warm 1.7B 832
+vs 692 ms, 0.6B 366 vs 325; its hour 1.7B 430 vs 392 s, 0.6B 194 vs 186. Per pass on a 5 s clip
+with 70 rows of prompt: encoder 52 ms against the reference's 60 (0.6B 38 vs 49); the prompt's
+rows 156 ms (0.6B 58), 197 GFLOP at 1.3 TFLOP/s, where the reference's whole decode (631 ms, 27
+tokens) leaves it ~80 ms; a step 22.3 ms (0.6B 9.6) against 18.3 to read the 1.7B's 1.83 GB at
+100 GB/s (0.6B 6.3) and the reference's ~20.5. The prompt's GEMMs at M = 70 are the first thing
+to profile (tile rows past M wasted), then the 0.6B's step: ~340 dispatches, a few µs each.
 
 Memory: in one pass, peak footprint grows with length faster than the reference's (1 → 10 minutes
 +509 vs +185 MiB for GigaAM, +695 vs +376 MiB for Parakeet); `wavo run` splits by default. Over a
@@ -335,6 +377,15 @@ two numbers (A/B/A, warm median unless stated), kept or rejected and why.
 
 ### Attention
 
+- 2026-12-08, Cohere Transcribe 2 (heads of 96 and 160), M5 (a MacBook Air, which throttles, so
+  A/B/A): Apple's 8×8 flash kernel for heads of a multiple of 32 in blocks of 64 v columns
+  (`wg.z`), each block scoring every key again, instead of the scores, softmax and values kernels,
+  which took ~70 of the nano's 135 ms encoder on 32.5 s. A/B/A nano `jfk` 81.6 / 73.9 / 83.2,
+  `dots` 356.1 / 299.3 / 363.7; 2B `jfk` 282.2 / 254.2 / 291.3, `dots` 1093.7 / 893.6 / 1181.2 ms
+  (the reference 83.5 / 306, 220.8 / 796 when cool, with its word alignment). Fixtures exact.
+  Kept. Against the reference without it (`transcribe-cli --timestamps segment`; wavo times
+  pieces), idle M5, call medians A/B/A: nano `jfk` 69.0 vs 71.9, `dots` 261 vs 272; 2B `jfk` 193
+  vs 197, `dots` 669 vs 689 ms.
 - 2026-10-12, Parakeet V2 and V3, portable flash attention with relative positions (head_dim ≤
   128, a multiple of 4) instead of the scores, softmax and values kernels: the flash kernel's
   layout (32 queries × 32 keys, 128 threads, each on 2 queries × 4 keys), with q + u, q + v, k and
@@ -590,6 +641,14 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Whisper decoder
 
+- 2026-12-09, Cohere, four decoder steps in one GPU pass, each reading its token from the slot
+  where the step before left its argmax (`Pass::argmax` takes the slot); the steps after
+  `<|endoftext|>` are thrown away. On the M2 a nano step alone was 1.79 ms a pass and a second one
+  in the same pass 1.40 more: ~0.39 ms of recording (0.07), submit and readback per pass. Steps
+  per pass, M2 call medians on the 5 s / 15 s clips: 1: 96.0 / 225.4, 2: 92.8 / 212.7, 4: 90.7 /
+  206.4, 8: 96.3 / 209.9 ms (8 wastes more after the end). The hour of English (392 pieces of 2–15
+  s, `batch`, process wall) 1 / 4 / 1 / 4: 55.08 / 52.43 / 55.32 / 52.33 s, transcribe.cpp 0.6.0
+  52.5 (`scripts/speed.py`). M5 5 s 56.4 → 52.5 ms. Fixtures exact. Kept.
 - 2026-10-12, Whisper and Moonshine, the decoder's reductions on subgroups with the fast tier
   (Apple, NVIDIA: `subgroupAdd` for the gemv's 32-lane sums, subgroup sums and maxima across the 8
   subgroups of `attend`'s and the one-row LayerNorm's 256 threads; subgroup.wgsl's functions put
@@ -634,6 +693,12 @@ first call 11.2 / 12.5 s, load 1.3–1.6 s, 0.55 GB (2 / 4 cores).
 
 ### Frontend and FFT
 
+- 2026-12-09, Parakeet's frontend (Parakeet, Cohere, the diarizer), frames in blocks of 32 on the
+  CPU's threads (`cpu::par_each`), each computed as before: features bit-identical. M2 nano 5 s
+  clip, frontend 1.35 ms one thread (transcribe.cpp 0.5), 15 s 4.19 (1.4). The hour of English
+  (392 pieces, `batch`, process wall) A/B ×3: Parakeet V3 52.18 / 50.75, 51.37 / 50.92, 51.40 /
+  50.79 s; Cohere nano 52.4 → 51.6 / 51.4 s (with four decoder steps a pass: Whisper decoder).
+  Kept.
 - 2026-10-10, all models, the own FFT with two radix-2 stages per pass (same butterflies, half
   the memory passes): 7945HX Parakeet jfk mel 4.24 / 4.22 / 4.28 / 4.16 ms, FFT 320 0.41 → 0.54
   µs. Rejected: no gain.
@@ -769,6 +834,14 @@ plus first call.
 
 Numbers are in the plans' "## Result" sections.
 
+- 2026-12-11, Qwen3-ASR on the M5 (a MacBook Air: A/B/A after it cooled), warm medians wavo vs
+  transcribe.cpp 0.6.0: 0.6B `jobs-silence` 67 vs 74, `jfk` 300 vs 287, `dots` 1180 vs 1137 ms;
+  1.7B `jobs-silence` 136 vs 135, `jfk` 665 vs 623, `dots` 2652–2960 vs 3144 ms. Load 0.6B
+  ~100–125 vs 87–124, 1.7B ~265 vs ~149 ms (the upload, as for Cohere's 2B). Kept: the prefix's
+  K/V cached across calls (its 9 rows cost a whole pass of the weights through the tensor GEMM):
+  1.7B `jobs-silence` 226–276 → 136, `jfk` 776 → 665 ms. Kept: the prompt's attention in row
+  groups whose scratch fits 64 MB, `dots-full` (306 s) in one pass peak 3.7 → 2.7 GB.
+
 - 2026-10-12, Whisper turbo decoder on the RTX 4060, `ru-long` (117 steps), after the decoder
   entries of that day (GPU timestamps, each dispatch in its own pass): per token the gemvs 0.74
   ms (168 MB of Q8_0 at ~228 GB/s of the 272 peak; the head alone ~258), cross `attend` 0.14,
@@ -832,8 +905,89 @@ Numbers are in the plans' "## Result" sections.
 
 ### Neural Engine
 
-Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result).
+Speed, load and prepare times are in the [plan's Result](plans/completed/20261011-ane.md#result),
+for the Zapformer in [its plan's](plans/completed/20261202-zapformer-ane.md#result).
 
+- 2026-12-09, every program, on the M2: equal constants (axes, flags, scalars such as an epsilon) as
+  one `const` op instead of one per use. Core ML reads the program's text at each load, and the load
+  grows with its lines: Cohere nano's compiled `model.mil` 6,652 → 3,957 lines (3,156 → 457
+  constants). Load in fresh processes on a 5 s clip, A/B/A in blocks of 6, medians: GigaAM v3 52.7 →
+  45.5 ms, Parakeet V3 69.2 → 59.7, Cohere nano (#139) 120.0 → 99.3; the first call unchanged. The
+  same text before and after on each of the 392 pieces of an hour of English, for all three. Kept,
+  with `GRAPH` 4.
+- 2026-12-09, Cohere Transcribe 2's encoder on the ANE (`src/cohere/ane.rs`, the decoder on the
+  GPU), M5 (MacBook Air). FluidAudio's notes (`Documentation/ASR/Cohere.md`) warn of channels near
+  7000 next to O(1) ones, so the RMS norm can't square the row in F16 as it is. As `x / s` (`s` the
+  row's largest magnitude), its squares' `reduce_mean` and `rsqrt`: nano within 15 s on FLEURS
+  5.34 / 5.33 over 14 sets, but Greek 7.98 / 7.68 with 103 of 586 clips differing in words, worse
+  on 47 and better on 20 (p 0.001), past the bound; the 2B in int8 +2.52 over 14 sets. The same
+  nano program on Core ML's GPU: Greek 7.71 / 7.68, 18 differing; with only its norms in fp32 (on
+  Core ML's CPU) as close: the ANE's `reduce_mean` and `rsqrt`. No change from Core ML's `silu`
+  instead of the tanh form (100 differing), the output as `x · (rsqrt / s)` instead of `(x / s) ·
+  rsqrt` (102), or F16 weights (+0.28). Kept: `layer_norm` over `[x·4/s, −x·4/s]` (mean 0,
+  variance `mean(x²)`), first half: Greek 7.71 / 7.68 with 16 differing; over 14 sets 5.35 / 5.33
+  in words, 10.64 / 10.63 as written, 116 of 7894 clips differing instead of 830; jfk's warm min
+  62.6 against 62.3 ms (the Air throttles, medians 67–85). `l2_norm` (over a `[t][d][1][1]` view,
+  this opset's has no `axes`) as close (17 differing) but 133 ms on jfk: not all on the ANE. The 2B
+  in int8 with it: 3.63 / 3.61 over 14 sets, 8.22 / 8.19 as written, 251 differing, within the
+  bounds (its int8 failure was the norm, not the weights as FluidAudio has it).
+- 2026-12-09, Cohere on the ANE against the GPU, M5, `wavo bench` jfk, load / first / warm ms:
+  nano GPU 52–88 / 87–105 / 65, ANE 106–116 / 70–72 / 58–61; the 2B GPU 292 / 304 / 188, ANE
+  267 / 240 / 171–183. The 2B's program is 1.8 GB, over the ~1 GiB the M2 takes: it stays on the
+  GPU (not run as two programs: the person's call).
+- 2026-12-09, Cohere nano on the ANE against the GPU, M2, `scripts/speed.py` in one run: the hour
+  38.9 / 51.6 s (92× / 69×), 231 / 385 J; the 5 s phrase in a new process 0.23 / 0.17 s. Load 117 /
+  56 ms: Core ML's load is 97 ms of it, the GPU decoder's 17 (one `const` op per value, #140, takes
+  it to 99). First call on 5 / 15 / 30 s 99 / 171 / 342 against 103 / 216 / 403 ms, warm 79 / 149 /
+  322 against 90 / 202 / 389. Kept in `Auto` (the person's call): the hour and its energy against
+  ~40 ms more on a 5 s phrase. Not tried: the decoder's load in parallel with Core ML's.
+- 2026-12-03, GigaAM v3, v4 and Parakeet V3 on the M5 (MacBook Air), how a call hands its arrays
+  to Core ML, after FluidAudio's PR #1168 (a prediction with only some of its outputs bound takes a
+  slow path: their joint 540 µs with three of five bound, 284 with all). wavo binds none of its one
+  output, so it never takes that path. Per call it makes its F16 input arrays, converts the mel and
+  masks into them and reads the output with its strides: 0.03 + 0.03 ms of gigaam-v3 `ru`'s 24.7 ms
+  `predict`; a program with no work on the same inputs and output takes 0.10 ms per `predict`.
+  Tried: the input arrays and their feature provider made once and refilled, with the output bound
+  to an array made once (`outputBackings`, which Core ML used); the same over IOSurface pixel
+  buffers (`OneComponent16Half`). The three in turn per call in one process, warm medians, ms, now
+  / reused and bound / IOSurface: v3 jfk 33.99 / 33.93 / 33.88, ru 27.42 / 27.44 / 27.40, ru-long
+  94.23 / 94.15 / 94.27; v4 27.20 / 27.17 / 27.15, 24.15 / 24.11 / 24.07, 85.30 / 85.12 / 85.08;
+  Parakeet 47.69 / 47.98 / 48.16, 36.58 / 36.99 / 36.44, 167.7 / 164.2 / 162.2. As separate
+  binaries A/B/A the same where the two main runs agree (Parakeet ru-long 157.1 / 158.4 against
+  157.7 / 158.5); medians of separate processes jump by up to 11 ms between runs on the Air.
+  Rejected: the call is the ANE's own time.
+- 2026-12-02, GigaAM v4 and Multilingual-v2 against the GPU on the M2, on an hour of Russian cut at
+  pauses (392 pieces), same text / WER: Core ML's `silu` is off by up to ~0.01 on the ANE (the first
+  conv's output 1.2% off Core ML's CPU, 0.22% as `x·(½ + ½·tanh(x/2))` or `x / (1 + exp(−x))`). The
+  tanh form took Multilingual-v2 from 65.3% / 0.97% to 92.1% / 0.10% and v4 from 91.6% / 0.27% to
+  93.4% / 0.13%; Multilingual-v2 then takes 40 s per hour of speech on the ANE instead of 38; kept.
+  The gates' `sigmoid` in that form changed nothing. v4 with F16 weights 98.5% / 0.065% at 14.7 s
+  per hour instead of 13.9, kept: F16 where the program fits the M2's ~1 GiB. Multilingual-v2 in F16
+  (1.4 GB) runs on Core ML's CPU there, F16 for its attention alone (0.94 GB) gave 91.6%, and its
+  int8 program on Core ML's CPU 93.4%: its int8 weights now set the limit, not the ANE's
+  arithmetic. Scaling the weights' columns before per-row int8 (as SmoothQuant) lowers their error
+  by 5–15% only, not tried end to end. In the Conformer programs the tanh form gives GigaAM v3
+  95.2% / 0.18% against 88.5% / 0.41% (96.9% / 0.09% with F16 weights, 0.42 GB), Parakeet V3 on an
+  hour of English 98.0% / 0.10% against 96.7% / 0.09%, at 24.7 s per hour instead of 22.4: GigaAM's
+  take it, Parakeet's keep Core ML's `silu` (next entry).
+- 2026-12-02, the tanh form in GigaAM's Conformer programs (v3, Multilingual Large), on the M5:
+  v3 against the GPU on the hour of Russian 95.4% / 0.16% instead of 88.3% / 0.41%; on FLEURS
+  Russian within 15 s ANE / GPU 4.09 / 4.11 instead of 4.14 / 4.11, 13 clips differing in words
+  instead of 31; 37.8 ms per call on jfk instead of 33.9 / 33.5 (A/B/A), 104.2 on ru-long instead
+  of 93.5 / 93.7, 13.7 s per hour instead of 12.4. Kept. Parakeet V3 with it on the hour of English
+  97.2% / 0.12% instead of 96.7% / 0.09%, at 20.4 s per hour instead of 19.5: no closer to the GPU,
+  rejected. SiLU as `x·sigmoid(x)`, two ops instead of five: the same texts as Core ML's `silu`
+  (the compiler fuses it, or its `sigmoid` errs alike), rejected.
+- 2026-12-02, FLEURS on the M2, the ANE against the GPU: on clips up to 15 s the same rate (v4 3.49
+  / 3.51 Russian, 4.83 / 4.83 English; Multilingual-v2 2.90 / 2.89, 4.43 / 4.42); on the longer
+  ones, which the ANE splits at 15 s and the GPU runs whole, v4 4.70 / 3.54 and 6.83 / 5.58,
+  Multilingual-v2 4.56 / 3.54 and 6.26 / 5.27 (v3 5.93 / 5.72).
+- 2026-12-02, FLEURS on the M5 by `scripts/wer.py run --backend ane` (#125), clips up to 15 s,
+  wrong words per 100 on the ANE / GPU: v4 4.17 / 4.19 over Russian and English, 10.98 / 10.97 as
+  written; Multilingual-v2 3.64 / 3.64 over 8 languages, 8.38 / 8.40 as written. Within the bounds.
+- A program's compiled model is cached under the GGUF's hash and `GRAPH`, not the program's: when
+  trying a change to a program, delete `~/Library/Caches/wavo/<stem>.*` before each build, or the
+  previous build loads.
 - 2026-10-12, the system caches the ANE compile per executable, by content: a copy under a new
   name or a rebuild pays the 10–25 s again, a `touch` or a move doesn't. Kept: `Auto` takes the
   ANE only after a load by the same program build on the same OS (a marker per program next to
@@ -887,4 +1041,4 @@ controls varying 2–3×), so their verdicts are not reliable and they may be re
 4. Fused online-softmax attention on cooperative matrices, 16 queries × 32 keys per workgroup:
    −28% peak memory, +12.6% time on ru-long. Rejected. A larger query tile was not tried.
 5. Whisper: compensated (Neumaier) summation in GEMM/LayerNorm to bit-match the CPU reference.
-   Correct but several times slower. Never do this; see agents.md → Correctness.
+   Correct but several times slower. Never do this; see AGENTS.md → Correctness.
