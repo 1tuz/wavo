@@ -10,7 +10,11 @@
 # repeating) or prints anything else.
 #
 # A SAMPLE `CLIP+lang=CODE` runs CLIP.wav with the language set (`-l CODE`): the transcript of
-# `Options::language`.
+# `Options::language`. `CLIP+hotwords=LIST` runs it with the terms of
+# tests/fixtures/hotwords/LIST.txt, one per line (`--vocabulary-file`): `Options::hotwords`. The
+# reference boosts Parakeet, prompts Qwen3-ASR with them and ignores them elsewhere, so GigaAM's
+# such blocks are wavo's.
+# `CLIP+clean` runs it with `--style clean`: `Options::clean`, Cohere Transcribe's clean transcript.
 #
 # The clips come from transcribe.cpp's samples/, or 3rd/samples/ for the ones it lacks
 # (scripts/samples-he.sh), and stay there; some are Google FLEURS recordings (CC-BY-4.0). The
@@ -32,11 +36,19 @@ if [ -f "$out" ]; then
 fi
 
 for s in "$@"; do
-  clip=${s%%+lang=*}
-  lang=${s#"$clip"} # empty or +lang=CODE
+  clip=${s%%+*}
+  lang='' hotwords='' style=''
+  case ${s#"$clip"} in
+    '') ;;
+    +lang=*) lang=${s#*+lang=} ;;
+    +hotwords=*) hotwords=tests/fixtures/hotwords/${s#*+hotwords=}.txt ;;
+    +clean) style=clean ;;
+    *) echo "$s: an option other than +lang=, +hotwords= and +clean" >&2; exit 1 ;;
+  esac
   wav=3rd/samples/$clip.wav
   [ -f "$wav" ] || wav=3rd/transcribe.cpp/samples/$clip.wav
-  "$cli" -m "$model" --timestamps "$timestamps" ${lang:+-l "${lang#+lang=}"} "$wav" \
+  "$cli" -m "$model" --timestamps "$timestamps" ${lang:+-l "$lang"} \
+    ${hotwords:+--vocabulary-file "$hotwords"} ${style:+--style "$style"} "$wav" \
     > "$tmp/raw" 2> /dev/null || { echo "$s: transcribe-cli failed" >&2; exit 1; }
   grep -qx 'run: ok' "$tmp/raw" || { echo "$s: $(grep '^run: ' "$tmp/raw")" >&2; exit 1; }
   # From `text:` to `realtime:` every line must be known, so the filter below drops no part of

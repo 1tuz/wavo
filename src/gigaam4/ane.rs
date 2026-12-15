@@ -38,7 +38,7 @@ pub fn build(g: &Gguf, p: &mut Program) -> Result<Vec<Var>> {
       p.input(&format!("reciprocal_{i}"), &[1]),
     ));
   }
-  let mut gr = Graph { p, g };
+  let mut gr = Graph { p, g, int8: true, tanh_silu: false };
   let causal = cfg.causal_frontend;
   let mut x = gr.binary("mul", &mel, &m0);
   let pads = if causal { [2, 0, 1, 1] } else { [1, 1, 1, 1] };

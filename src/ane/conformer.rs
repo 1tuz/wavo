@@ -2,9 +2,11 @@
 //! The Conformer blocks of `src/conformer.rs` as MIL ops over a fixed window of `t` frames, plus
 //! the op helpers the families' subsampling uses. Activations are F16. Padded frames are zeroed
 //! before the depthwise conv (`m`, `[t][1]`) and masked out of attention (`keys`, `[1][1][t]`).
+//! RMS norms (Cohere) divide each row by its largest magnitude first: Cohere's encoder carries
+//! channels of several thousands, whose squares overflow F16.
 
 use super::mil::{Program, Var};
-use crate::conformer::Config;
+use crate::conformer::{Attention, Config};
 use crate::cpu;
 use crate::error::Result;
 use crate::gguf::{Gguf, Type};
@@ -14,6 +16,10 @@ use crate::gpu::ConvNorm;
 pub struct Graph<'a> {
   pub p: &'a mut Program,
   pub g: &'a Gguf,
+  /// Q8_0 weights as int8 with one scale per output row, else F16.
+  pub int8: bool,
+  /// SiLU as `x·(½ + ½·tanh(x/2))`, else Core ML's `silu`: faster, off by up to ~0.01.
+  pub tanh_silu: bool,
 }
 
 fn broadcast(a: &[usize], b: &[usize]) -> Vec<usize> {
@@ -49,6 +55,22 @@ impl Graph<'_> {
 
   pub fn scale(&mut self, x: &Var, s: f32) -> Var {
     let s = self.p.scalar(s);
+    self.binary("mul", x, &s)
+  }
+
+  /// SiLU, as `x·(½ + ½·tanh(x/2))` with `tanh_silu`: the Neural Engine's own `silu` is off by up
+  /// to ~0.01, which over GigaAM Multilingual-v2's 25 layers changed the text of a third of the
+  /// pieces, and over v3's 16 more than a tenth.
+  pub fn silu(&mut self, x: &Var) -> Var {
+    if !self.tanh_silu {
+      return self.unary("silu", x);
+    }
+
+    let h = self.scale(x, 0.5);
+    let t = self.unary("tanh", &h);
+    let t = self.scale(&t, 0.5);
+    let half = self.p.scalar(0.5);
+    let s = self.binary("add", &t, &half);
     self.binary("mul", x, &s)
   }
 
@@ -90,14 +112,28 @@ impl Graph<'_> {
     pad: usize,
     groups: usize,
   ) -> Var {
+    let pads = vec![pad; 2 * (x.shape.len() - 2)];
+    self.conv_padded(x, w, b, stride, &pads, groups)
+  }
+
+  /// [`conv`](Self::conv) with `pads` before and after each spatial axis in turn.
+  pub fn conv_padded(
+    &mut self,
+    x: &Var,
+    w: &Var,
+    b: Option<&Var>,
+    stride: usize,
+    pads: &[usize],
+    groups: usize,
+  ) -> Var {
     let spatial = x.shape.len() - 2;
     let strides = self.p.list(&vec![stride as i64; spatial]);
-    let pads = self.p.list(&vec![pad as i64; 2 * spatial]);
+    let pad = self.p.list(&pads.iter().map(|&p| p as i64).collect::<Vec<_>>());
     let dilations = self.p.list(&vec![1; spatial]);
     let (pad_type, groups_v) = (self.p.string("custom"), self.p.int(groups as i64));
     let mut shape = vec![1, w.shape[0]];
     for i in 0..spatial {
-      shape.push((x.shape[2 + i] + 2 * pad - w.shape[2 + i]) / stride + 1);
+      shape.push((x.shape[2 + i] + pads[2 * i] + pads[2 * i + 1] - w.shape[2 + i]) / stride + 1);
     }
 
     let mut inputs = vec![
@@ -105,7 +141,7 @@ impl Graph<'_> {
       ("weight", w),
       ("strides", &strides),
       ("pad_type", &pad_type),
-      ("pad", &pads),
+      ("pad", &pad),
       ("dilations", &dilations),
       ("groups", &groups_v),
     ];
@@ -129,22 +165,76 @@ impl Graph<'_> {
   }
 
   /// The linear layer `{name}.weight` (ggml `dims`, `[.., in, out]`) over the last axis of `x`,
-  /// with `{name}.bias` when `bias`. Q8_0 weights become int8 per output row, others F16.
+  /// with `{name}.bias` when `bias`. Q8_0 weights become int8 per output row when `int8`, others
+  /// F16.
   pub fn linear(&mut self, x: &Var, name: &str, dims: &[usize], bias: bool) -> Result<Var> {
-    let (n_in, n_out) = (dims[dims.len() - 2], dims[dims.len() - 1]);
+    let n_out = dims[dims.len() - 1];
     let t = self.g.tensor(&format!("{name}.weight"), dims)?;
-    let w = t.to_f32()?;
-    let w = match t.ty {
-      Type::Q8_0 => self.p.int8(n_out, n_in, &w),
-      _ => self.p.tensor(&[n_out, n_in], &w),
-    };
-    let b =
-      if bias { Some(self.constant(&format!("{name}.bias"), &[n_out], &[n_out])?) } else { None };
+    let b = if bias { Some(self.f32s(&format!("{name}.bias"), &[n_out])?) } else { None };
+    Ok(self.dense(x, &t.to_f32()?, self.int8 && t.ty == Type::Q8_0, n_out, b.as_deref()))
+  }
+
+  /// A linear layer of `w` `[n_out][in]` and `bias` over the last axis of `x`: int8 per output
+  /// row when `int8`, else F16.
+  pub fn dense(
+    &mut self,
+    x: &Var,
+    w: &[f32],
+    int8: bool,
+    n_out: usize,
+    bias: Option<&[f32]>,
+  ) -> Var {
+    let n_in = w.len() / n_out;
+    let w = if int8 { self.p.int8(n_out, n_in, w) } else { self.p.tensor(&[n_out, n_in], w) };
+    let b = bias.map(|b| self.p.tensor(&[n_out], b));
     let mut shape = x.shape.clone();
     *shape.last_mut().unwrap() = n_out;
     let mut inputs = vec![("x", x), ("weight", &w)];
     inputs.extend(b.as_ref().map(|b| ("bias", b)));
-    Ok(self.op("linear", &inputs, shape))
+    self.op("linear", &inputs, shape)
+  }
+
+  /// RMS norm over the last axis with `{name}.weight`, as Core ML's `layer_norm` over `[x, −x]`
+  /// (mean 0, variance `mean(x²)`), first half: on the Neural Engine `reduce_mean` and `rsqrt` are
+  /// too coarse, Cohere nano's Greek in FLEURS then differed from the GPU on 103 of 586 clips
+  /// instead of 16. The row is first scaled to a largest magnitude of 4, which keeps the squares
+  /// within F16 next to Cohere's channels near 7000 and leaves the result as it is; `layer_norm`'s
+  /// epsilon of 1e-5 on that scale stands in for the model's (Cohere's 2.4e-10 is no F16 value).
+  pub fn rms_norm(&mut self, x: &Var, name: &str) -> Result<Var> {
+    let (n, d) = (x.shape.len(), *x.shape.last().unwrap());
+    let gamma = self.constant(&format!("{name}.weight"), &[d], &[d])?;
+    let mut row = x.shape.clone();
+    row[n - 1] = 1;
+    let (axes, keep) = (self.p.list(&[-1]), self.p.boolean(true));
+    let a = self.unary("abs", x);
+    let s = self.op("reduce_max", &[("x", &a), ("axes", &axes), ("keep_dims", &keep)], row);
+    let floor = self.p.scalar(0.01);
+    let s = self.binary("add", &s, &floor);
+    let four = self.p.scalar(4.0);
+    let k = self.binary("real_div", &four, &s);
+    let x = self.binary("mul", x, &k);
+    let neg = self.scale(&x, -1.0);
+    let (axis, interleave) = (self.p.int(n as i64 - 1), self.p.boolean(false));
+    let mut both = x.shape.clone();
+    both[n - 1] = 2 * d;
+    let both = self.p.op(
+      "concat",
+      &[("values", &[&x, &neg]), ("axis", &[&axis]), ("interleave", &[&interleave])],
+      both,
+    );
+    let eps = self.p.scalar(1e-5);
+    let inputs = [("x", &both), ("axes", &axes), ("epsilon", &eps)];
+    let y = self.op("layer_norm", &inputs, both.shape.clone());
+    let y = self.slice(&y, &vec![0; n], &x.shape);
+    Ok(self.binary("mul", &y, &gamma))
+  }
+
+  /// The block norm `name`: RMS with `c.rms`, else LayerNorm.
+  fn norm(&mut self, c: &Config, x: &Var, name: &str) -> Result<Var> {
+    match c.rms {
+      Some(_) => self.rms_norm(x, name),
+      None => self.layer_norm(x, name),
+    }
   }
 
   /// LayerNorm (eps 1e-5) over the last axis with `{name}.weight` and `{name}.bias`.
@@ -159,7 +249,7 @@ impl Graph<'_> {
 }
 
 /// The blocks over `x` `[t][d]`, with `m` `[t][1]` 1 on valid frames and `keys` `[1][1][t]` the
-/// additive key mask. Attention is rotary with base `theta` when given, else relative.
+/// additive key mask. Rotary and normed attention take the rotary base `theta`.
 pub fn blocks(
   gr: &mut Graph,
   c: &Config,
@@ -177,18 +267,29 @@ pub fn blocks(
     x = attention(gr, c, &b, &x, keys, pos.as_ref())?;
     x = conv(gr, c, &b, &x, m)?;
     x = feed_forward(gr, c, &b, "ff2", &x)?;
-    // The block output is norm_out(x), not the residual stream.
-    x = gr.layer_norm(&x, &format!("{b}norm_out"))?;
+    // The block output is norm_out(x), not the residual stream; Cohere has none.
+    if c.rms.is_none() {
+      x = gr.layer_norm(&x, &format!("{b}norm_out"))?;
+    }
   }
 
   Ok(x)
 }
 
 fn feed_forward(gr: &mut Graph, c: &Config, b: &str, n: &str, x: &Var) -> Result<Var> {
-  let y = gr.layer_norm(x, &format!("{b}norm_{n}"))?;
-  let y = gr.linear(&y, &format!("{b}{n}.linear1"), &[c.d, c.d_ff], c.bias)?;
-  let y = gr.unary("silu", &y);
-  let y = gr.linear(&y, &format!("{b}{n}.linear2"), &[c.d_ff, c.d], c.bias)?;
+  let y = gr.norm(c, x, &format!("{b}norm_{n}"))?;
+  let y = if c.gated {
+    // SwiGLU: down(SiLU(gate(y)) · up(y)).
+    let up = gr.linear(&y, &format!("{b}{n}.up_proj"), &[c.d, c.d_ff], c.bias)?;
+    let gate = gr.linear(&y, &format!("{b}{n}.gate_proj"), &[c.d, c.d_ff], c.bias)?;
+    let gate = gr.silu(&gate);
+    let y = gr.binary("mul", &gate, &up);
+    gr.linear(&y, &format!("{b}{n}.down_proj"), &[c.d_ff, c.d], c.bias)?
+  } else {
+    let y = gr.linear(&y, &format!("{b}{n}.linear1"), &[c.d, c.d_ff], c.bias)?;
+    let y = gr.silu(&y);
+    gr.linear(&y, &format!("{b}{n}.linear2"), &[c.d_ff, c.d], c.bias)?
+  };
   let y = gr.scale(&y, 0.5);
   Ok(gr.binary("add", x, &y))
 }
@@ -201,6 +302,22 @@ fn rotary(gr: &mut Graph, t: usize, hd: usize, theta: f64) -> [Var; 2] {
     (0..t * hd).map(|i| f(angle(i / hd, i % hd)) as f32).collect()
   };
   [gr.p.tensor(&[t, 1, hd], &table(f64::cos)), gr.p.tensor(&[t, 1, hd], &table(f64::sin))]
+}
+
+/// `x·cos + rotate_half(x)·sin` over `x` `[t][h][hd]` (NEOX: the second half negated in front).
+fn rotate(gr: &mut Graph, x: &Var, [cos, sin]: &[Var; 2]) -> Var {
+  let (t, h, hd) = (x.shape[0], x.shape[1], x.shape[2]);
+  let lo = gr.slice(x, &[0, 0, 0], &[t, h, hd / 2]);
+  let hi = gr.slice(x, &[0, 0, hd / 2], &[t, h, hd]);
+  let hi = gr.scale(&hi, -1.0);
+  let (axis, interleave) = (gr.p.int(2), gr.p.boolean(false));
+  let rot = gr.p.op(
+    "concat",
+    &[("values", &[&hi, &lo]), ("axis", &[&axis]), ("interleave", &[&interleave])],
+    vec![t, h, hd],
+  );
+  let (xc, rs) = (gr.binary("mul", x, cos), gr.binary("mul", &rot, sin));
+  gr.binary("add", &xc, &rs)
 }
 
 /// `[heads][t][hd]` from `[t][d]`.
@@ -219,29 +336,34 @@ fn attention(
 ) -> Result<Var> {
   let (t, d, h, hd) = (x.shape[0], c.d, c.heads, c.head_dim());
   let a = |n: &str| format!("{b}attn.{n}");
-  let y = gr.layer_norm(x, &format!("{b}norm_attn"))?;
-  let scores = match rope {
-    Some([cos, sin]) => {
+  let y = gr.norm(c, x, &format!("{b}norm_attn"))?;
+  // q, k and v have no biases in normed attention.
+  let qkv_bias = c.bias && !matches!(c.attention, Attention::Normed);
+  let scores = match (c.attention, rope) {
+    (Attention::Rotary, Some(rope)) => {
       // Rotary on the normalized input of q and k: y·cos + rotate_half(y)·sin per head.
       let y3 = gr.reshape(&y, &[t, h, hd]);
-      let lo = gr.slice(&y3, &[0, 0, 0], &[t, h, hd / 2]);
-      let hi = gr.slice(&y3, &[0, 0, hd / 2], &[t, h, hd]);
-      let hi = gr.scale(&hi, -1.0);
-      let (axis, interleave) = (gr.p.int(2), gr.p.boolean(false));
-      let rot = gr.p.op(
-        "concat",
-        &[("values", &[&hi, &lo]), ("axis", &[&axis]), ("interleave", &[&interleave])],
-        vec![t, h, hd],
-      );
-      let (yc, rs) = (gr.binary("mul", &y3, cos), gr.binary("mul", &rot, sin));
-      let yr = gr.binary("add", &yc, &rs);
+      let yr = rotate(gr, &y3, rope);
       let yr = gr.reshape(&yr, &[t, d]);
       let q = gr.linear(&yr, &a("linear_q"), &[d, d], c.bias)?;
       let k = gr.linear(&yr, &a("linear_k"), &[d, d], c.bias)?;
       let (q, k) = (heads(gr, c, &q), heads(gr, c, &k));
       gr.matmul(&q, &k, true)
     }
-    None => {
+    (Attention::Normed, Some(rope)) => {
+      // Each head of q and k RMS-normed, then rotated.
+      let mut qk = Vec::new();
+      for n in ["q", "k"] {
+        let y = gr.linear(&y, &a(&format!("linear_{n}")), &[d, d], false)?;
+        let y = gr.reshape(&y, &[t, h, hd]);
+        let y = gr.rms_norm(&y, &a(&format!("{n}_norm")))?;
+        let y = rotate(gr, &y, rope);
+        qk.push(gr.transpose(&y, &[1, 0, 2]));
+      }
+      gr.matmul(&qk[0], &qk[1], true)
+    }
+    // Relative.
+    _ => {
       // Transformer-XL: (q + u)·kᵀ + rel_shift((q + v)·pᵀ), p the projected positions
       // t − 1 … 1 − t, constant for the window.
       let q = gr.linear(&y, &a("linear_q"), &[d, d], c.bias)?;
@@ -274,7 +396,7 @@ fn attention(
       gr.binary("add", &ac, &bd)
     }
   };
-  let v = gr.linear(&y, &a("linear_v"), &[d, d], c.bias)?;
+  let v = gr.linear(&y, &a("linear_v"), &[d, d], qkv_bias)?;
   let v = heads(gr, c, &v);
   let s = gr.scale(&scores, 1.0 / (hd as f32).sqrt());
   let s = gr.binary("add", &s, keys);
@@ -300,8 +422,10 @@ fn positions(gr: &mut Graph, name: &str, t: usize, d: usize, h: usize) -> Result
 
 fn conv(gr: &mut Graph, c: &Config, b: &str, x: &Var, m: &Var) -> Result<Var> {
   let (t, d, k) = (x.shape[0], c.d, c.kernel);
-  let y = gr.layer_norm(x, &format!("{b}norm_conv"))?;
-  let y = gr.linear(&y, &format!("{b}conv.pointwise1"), &[1, d, 2 * d], c.bias)?;
+  // Cohere's pointwise convs are stored as linear layers.
+  let pw = |out: usize| if c.rms.is_some() { vec![d, out] } else { vec![1, d, out] };
+  let y = gr.norm(c, x, &format!("{b}norm_conv"))?;
+  let y = gr.linear(&y, &format!("{b}conv.pointwise1"), &pw(2 * d), c.bias)?;
   let (value, gate) = (gr.slice(&y, &[0, 0], &[t, d]), gr.slice(&y, &[0, d], &[t, 2 * d]));
   let gate = gr.unary("sigmoid", &gate);
   let y = gr.binary("mul", &value, &gate);
@@ -310,9 +434,13 @@ fn conv(gr: &mut Graph, c: &Config, b: &str, x: &Var, m: &Var) -> Result<Var> {
   let y = gr.reshape(&y, &[1, d, t]);
   let w = gr.f32s(&format!("{b}conv.depthwise.weight"), &[k, 1, d])?; // [d][k]
   let (w, bias) = match c.conv_norm {
-    // BatchNorm folded into the depthwise conv.
+    // BatchNorm folded into the depthwise conv, and into its bias when it has one (Cohere).
     ConvNorm::Affine => {
-      let (scale, shift) = crate::conformer::batch_norm(gr.g, &format!("{b}conv.bn"), d)?;
+      let (scale, mut shift) = crate::conformer::batch_norm(gr.g, &format!("{b}conv.bn"), d)?;
+      if c.bias {
+        let bias = gr.f32s(&format!("{b}conv.depthwise.bias"), &[d])?;
+        shift.iter_mut().zip(scale.iter().zip(bias)).for_each(|(s, (a, b))| *s += a * b);
+      }
       (w.iter().enumerate().map(|(i, w)| w * scale[i / k]).collect(), shift)
     }
     ConvNorm::LayerNorm => {
@@ -327,7 +455,7 @@ fn conv(gr: &mut Graph, c: &Config, b: &str, x: &Var, m: &Var) -> Result<Var> {
     ConvNorm::LayerNorm => gr.layer_norm(&y, &format!("{b}conv.ln"))?,
     ConvNorm::Affine => y,
   };
-  let y = gr.unary("silu", &y);
-  let y = gr.linear(&y, &format!("{b}conv.pointwise2"), &[1, d, d], c.bias)?;
+  let y = gr.silu(&y);
+  let y = gr.linear(&y, &format!("{b}conv.pointwise2"), &pw(d), c.bias)?;
   Ok(gr.binary("add", x, &y))
 }

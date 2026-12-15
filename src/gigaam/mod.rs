@@ -1,14 +1,18 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
-//! GigaAM v3: log-mel frontend on the CPU, Conformer encoder with rotary attention on the GPU or
-//! the Neural Engine, and one of two heads: RNN-T (greedy decoding on the CPU) or CTC (logits as
-//! the encoder's last layer, greedy collapse on the CPU). The e2e variants use SentencePiece
-//! pieces, the others characters.
+//! GigaAM: log-mel frontend on the CPU, an encoder, and one of two heads: RNN-T (greedy decoding on
+//! the CPU) or CTC (logits as the encoder's last layer, greedy collapse on the CPU). v3 and
+//! Multilingual have a Conformer encoder with rotary attention, v4 and Multilingual-v2 the
+//! Zapformer (`zap`), always with RNN-T; both run on the GPU, the CPU or the Neural Engine.
+//! The e2e variants use SentencePiece pieces, the others characters. Hotwords bias the RNN-T
+//! decoder; the CTC heads ignore them.
 
 pub mod ane;
 mod cpu;
 pub(super) mod decoder;
 mod encoder;
 pub(super) mod frontend;
+pub mod vad;
+mod zap;
 
 use decoder::Decoder;
 use encoder::Encoder;
@@ -17,12 +21,21 @@ use frontend::Frontend;
 use crate::ane::{Backend, Target};
 use crate::conformer::{self, Attention};
 use crate::error::{Result, bail};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, Tensor};
+use crate::hotwords::{self, Boost};
 use crate::sentencepiece::{self, Tokenizer};
 use crate::{Token, Transcript};
 
 /// Encoder frame length: 10 ms hop × subsampling 4.
 const FRAME_MS: u32 = 40;
+
+/// A hotword's bonus per matched token, in logits, for v3's and Multilingual-v2's pieces: the
+/// highest that added no errors with unrelated terms on FLEURS (`scripts/wer.py hotwords`).
+const BOOST: f32 = 2.0;
+
+/// The bonus for shorter tokens, v4's and characters: the more tokens a word is, the harder a
+/// broken match pulls toward a listed one.
+pub(super) const BOOST_SHORT: f32 = 1.0;
 
 enum Head {
   /// The encoder outputs the joint's encoder projection.
@@ -31,19 +44,31 @@ enum Head {
   Ctc { blank: usize },
 }
 
+/// The encoder of a file: Conformer (v3, multilingual v1) or Zapformer (v4, multilingual v2).
+enum Encoders {
+  Conformer(Backend<Encoder, cpu::Encoder>),
+  Zap(Backend<zap::Gpu, zap::Encoder>, zap::Config),
+}
+
 pub struct Gigaam {
-  backend: Backend<Encoder, cpu::Encoder>,
+  backend: Encoders,
   frontend: Frontend,
   head: Head,
   tok: Tokenizer,
-  /// A character vocabulary (`ctc`, `rnnt`): words have no `▁`, a space token goes between them.
+  /// Words have no `▁`, a space token goes between them: a character vocabulary (`ctc`, `rnnt`)
+  /// or Multilingual-v2's pieces.
   chars: bool,
+  /// A character vocabulary (`ctc`, `rnnt`): a hotword's first letter is no piece of its own.
+  letters: bool,
+  bonus: f32,
 }
 
 /// The encoder's checked metadata.
 struct Config {
   conformer: conformer::Config,
   mels: usize,
+  /// The subsampling convs' kernel: 5, or 3 for the VAD.
+  subs: usize,
   /// RoPE base: GigaAM passes `pos_emb_max_len` (5000) as theta.
   theta: f64,
   /// `rnnt` or `ctc`.
@@ -52,23 +77,38 @@ struct Config {
   head: (&'static str, Vec<usize>),
 }
 
-fn config(g: &Gguf) -> Result<Config> {
+/// Whether `g` holds the Zapformer (v4, Multilingual-v2).
+fn zapformer(g: &Gguf) -> bool {
+  g.optional::<&str>("stt.gigaam.encoder.type").is_ok_and(|t| t == Some("zapformer"))
+}
+
+/// Checks what both encoders share: the frontend and the 40 ms encoder frame.
+fn check_frontend(g: &Gguf) -> Result<()> {
   g.check("general.architecture", &["gigaam"])?;
-  g.check("stt.gigaam.encoder.self_attention_model", &["rotary"])?;
-  g.check("tokenizer.ggml.model", &["bpe", "char"])?;
-  g.check("stt.gigaam.encoder.subs_kernel_size", &[5u32])?;
   g.check("stt.gigaam.encoder.subsampling_factor", &[4u32])?;
   g.check("stt.frontend.sample_rate", &[16000u32])?;
   g.check("stt.frontend.n_fft", &[frontend::N_FFT as u32])?;
   g.check("stt.frontend.win_length", &[frontend::N_FFT as u32])?;
-  g.check("stt.frontend.hop_length", &[frontend::HOP as u32])?;
+  g.check("stt.frontend.hop_length", &[frontend::HOP as u32])
+}
+
+fn config(g: &Gguf) -> Result<Config> {
+  check_frontend(g)?;
+  g.check("stt.gigaam.encoder.self_attention_model", &["rotary"])?;
+  let kind = g.get::<&str>("stt.gigaam.head_kind")?;
+  if kind != "vad" {
+    g.check("tokenizer.ggml.model", &["bpe", "char"])?;
+  }
+
+  // The speech-to-text models subsample with kernel 5, as their Neural Engine program does.
+  let subs = if kind == "vad" { 3 } else { 5 };
+  g.check("stt.gigaam.encoder.subs_kernel_size", &[subs as u32])?;
   let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
   let cfg = conformer::Config::load(g, "gigaam", Attention::Rotary, true)?;
   let d = cfg.d;
-  let kind = g.get::<&str>("stt.gigaam.head_kind")?;
   let (rnnt, head) = match kind {
     "rnnt" => (true, ("joint.enc", vec![d, u("joint.hidden")?])),
-    "ctc" => {
+    "ctc" | "vad" => {
       g.check("stt.gigaam.head.feat_in", &[d as u32])?;
       (false, ("head.ctc", vec![1, d, u("head.num_classes")?]))
     }
@@ -77,10 +117,53 @@ fn config(g: &Gguf) -> Result<Config> {
   Ok(Config {
     conformer: cfg,
     mels: g.get::<u32>("stt.frontend.num_mels")? as usize,
+    subs,
     theta: u("encoder.pos_emb_max_len")? as f64,
     rnnt,
     head,
   })
+}
+
+/// The weight of the head's linear layer `name`, as `dims`, and its bias. A head of one output,
+/// the VAD's `[1, d, 1]`, is stored as `[1, d]`: ggml drops a tensor's trailing dims of 1.
+fn head<'a>(g: &'a Gguf, name: &str, dims: &'a [usize]) -> Result<(Tensor<'a>, Vec<f32>)> {
+  let stored = match dims {
+    [.., 1] => &dims[..dims.len() - 1],
+    _ => dims,
+  };
+  let mut w = g.tensor(&format!("{name}.weight"), stored)?;
+  w.dims = dims;
+  let b = g.tensor(&format!("{name}.bias"), &dims[dims.len() - 1..])?.to_f32()?;
+  Ok((w, b))
+}
+
+/// The tokenizer of a head of `classes` outputs, and its blank.
+fn vocabulary(g: &Gguf, classes: usize) -> Result<(Tokenizer, usize)> {
+  let tok = Tokenizer::new(&g.array("tokenizer.ggml.tokens")?);
+  let blank = g.get::<u32>("tokenizer.ggml.blank_token_id")? as usize;
+  let types = g.array::<i32>("tokenizer.ggml.token_type")?;
+  if tok.len() != classes || blank >= classes || types.len() != classes {
+    bail!(
+      "vocabulary of {} tokens, {} types, {classes} classes, blank {blank}",
+      tok.len(),
+      types.len()
+    );
+  }
+
+  let scores = g.optional_array::<f32>("tokenizer.ggml.scores")?;
+  Ok((tok.spelling(&types, scores), blank))
+}
+
+/// The RNN-T head of `classes` outputs: its predictor and joint, blank's logit lowered by
+/// `penalty` past the start.
+fn rnnt(g: &Gguf, classes: usize, blank: usize, penalty: f32) -> Result<Head> {
+  let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
+  g.check("stt.gigaam.joint.activation", &["relu"])?;
+  g.check("stt.gigaam.predictor.n_layers", &[1u32])?;
+  g.check("stt.gigaam.predictor.vocab", &[classes as u32])?;
+  let (hidden, joint) = (u("predictor.hidden")?, u("joint.hidden")?);
+  let decoder = Decoder::new(g, hidden, joint, classes, blank, penalty)?;
+  Ok(Head::Rnnt(Box::new(decoder)))
 }
 
 /// The rotary table for `frames` positions: per position head_dim / 2 cosines, then as many sines.
@@ -98,51 +181,91 @@ fn rope(frames: usize, hd: usize, theta: f64) -> Vec<f32> {
 
 impl Gigaam {
   pub fn load(g: &Gguf, target: Target) -> Result<Self> {
+    if zapformer(g) {
+      return Self::load_zap(g, target);
+    }
+
     let cfg = config(g)?;
     let u = |key: &str| g.get::<u32>(&format!("stt.gigaam.{key}")).map(|v| v as usize);
-    let tok = Tokenizer::new(&g.array("tokenizer.ggml.tokens")?);
-    let chars = g.get::<&str>("tokenizer.ggml.model")? == "char";
-    let blank = g.get::<u32>("tokenizer.ggml.blank_token_id")? as usize;
     let classes = if cfg.rnnt { u("joint.num_classes")? } else { u("head.num_classes")? };
-    if tok.len() != classes || blank >= classes {
-      bail!("vocabulary of {} tokens, {classes} classes, blank {blank}", tok.len());
-    }
-    let head = if cfg.rnnt {
-      g.check("stt.gigaam.joint.activation", &["relu"])?;
-      g.check("stt.gigaam.predictor.n_layers", &[1u32])?;
-      g.check("stt.gigaam.predictor.vocab", &[classes as u32])?;
-      let joint = u("joint.hidden")?;
-      Head::Rnnt(Box::new(Decoder::new(g, u("predictor.hidden")?, joint, classes, blank)?))
-    } else {
-      Head::Ctc { blank }
-    };
+    let (tok, blank) = vocabulary(g, classes)?;
+    let chars = g.get::<&str>("tokenizer.ggml.model")? == "char";
+    let (letters, bonus) = (chars, if chars { BOOST_SHORT } else { BOOST });
+    let head = if cfg.rnnt { rnnt(g, classes, blank, 0.0)? } else { Head::Ctc { blank } };
     let frontend = Frontend::new(g, cfg.mels)?;
     let backend = Backend::new(
       target,
       |gpu| {
         let (name, dims) = &cfg.head;
-        Encoder::new(gpu, g, cfg.conformer, cfg.mels, cfg.theta, (name, dims))
+        Encoder::new(gpu, g, cfg.conformer, (cfg.mels, cfg.subs), cfg.theta, (name, dims))
       },
       || cpu::Encoder::new(g, config(g)?),
     )?;
-    Ok(Self { backend, frontend, head, tok, chars })
+    let backend = Encoders::Conformer(backend);
+    Ok(Self { backend, frontend, head, tok, chars, letters, bonus })
+  }
+
+  /// A Zapformer file: RNN-T over SentencePiece pieces.
+  fn load_zap(g: &Gguf, target: Target) -> Result<Self> {
+    check_frontend(g)?;
+    g.check("stt.gigaam.head_kind", &["rnnt"])?;
+    g.check("tokenizer.ggml.model", &["bpe"])?;
+
+    let cfg = zap::Config::load(g)?;
+    let classes = g.get::<u32>("stt.gigaam.joint.num_classes")? as usize;
+    let (tok, blank) = vocabulary(g, classes)?;
+
+    // Multilingual-v2's pieces carry no `▁`: a `▁` token goes between words, as a space token
+    // goes in a character vocabulary.
+    let pieces = g.array::<&str>("tokenizer.ggml.tokens")?;
+    let chars = !pieces.iter().any(|p| *p != "▁" && p.starts_with('▁'));
+    // Multilingual-v2's 4k pieces are longer than v4's 1k.
+    let bonus = if chars { BOOST } else { BOOST_SHORT };
+    // Measured on v4 only.
+    let penalty = if chars { 0.0 } else { decoder::BLANK_PENALTY };
+
+    let head = rnnt(g, classes, blank, penalty)?;
+    let frontend = Frontend::new(g, cfg.mels)?;
+    let joint = g.get::<u32>("stt.gigaam.joint.hidden")? as usize;
+    let backend = Backend::new(
+      target,
+      |gpu| zap::Gpu::new(gpu, g, &cfg, joint),
+      || zap::Encoder::new(g, &cfg, joint),
+    )?;
+    let backend = Encoders::Zap(backend, cfg);
+    Ok(Self { backend, frontend, head, tok, chars, letters: false, bonus })
+  }
+
+  pub fn is_zapformer(&self) -> bool {
+    matches!(self.backend, Encoders::Zap(..))
   }
 
   pub fn chars(&self) -> bool {
     self.chars
   }
 
-  pub fn device(&self) -> &crate::Device {
-    self.backend.device()
+  /// The decoder's bias toward `terms`; `None` for a CTC head, or when it spells none of them.
+  pub fn boost(&self, terms: &[String]) -> Option<Boost> {
+    match self.head {
+      Head::Rnnt(_) => hotwords::build(&self.tok, terms, self.bonus, self.letters as usize),
+      Head::Ctc { .. } => None,
+    }
   }
 
-  pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
+  pub fn device(&self) -> &crate::Device {
+    match &self.backend {
+      Encoders::Conformer(b) => b.device(),
+      Encoders::Zap(b, _) => b.device(),
+    }
+  }
+
+  pub fn transcribe(&self, pcm: &[f32], boost: Option<&Boost>) -> Result<Transcript> {
     let enc = self.encode(pcm)?;
     if enc.is_empty() {
       return Ok(Transcript::default());
     }
     let ids = match &self.head {
-      Head::Rnnt(decoder) => decoder.decode(&enc),
+      Head::Rnnt(decoder) => decoder.decode(&enc, boost),
       Head::Ctc { blank } => decoder::ctc(&enc, self.tok.len(), *blank),
     };
     let (ids, frames): (Vec<usize>, Vec<u32>) =
@@ -209,9 +332,12 @@ impl Gigaam {
       return Ok(Vec::new());
     }
     match &self.backend {
-      Backend::Gpu(gpu) => gpu.1.run(&gpu.0, &mel),
-      Backend::Ane(model) => ane::run(model, &mel, self.frontend.mels()),
-      Backend::Cpu(encoder) => Ok(encoder.run(&mel)),
+      Encoders::Conformer(Backend::Gpu(gpu)) => gpu.1.run(&gpu.0, &mel),
+      Encoders::Conformer(Backend::Ane(model)) => ane::run(model, &mel, self.frontend.mels()),
+      Encoders::Conformer(Backend::Cpu(encoder)) => Ok(encoder.run(&mel)),
+      Encoders::Zap(Backend::Gpu(gpu), _) => gpu.1.run(&gpu.0, &mel),
+      Encoders::Zap(Backend::Ane(model), cfg) => ane::run_zap(model, &mel, cfg),
+      Encoders::Zap(Backend::Cpu(encoder), _) => Ok(encoder.run(&mel)),
     }
   }
 }

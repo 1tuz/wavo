@@ -1,7 +1,7 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! The Neural Engine backend (macOS): a family's encoder written from its GGUF as a Core ML
 //! program with one fixed 15 s window, compiled once by `prepare` and run through Core ML. The
-//! frontend and the decoder stay on the CPU.
+//! frontend stays on the CPU, and so does the decoder but Cohere Transcribe's, on the GPU.
 //!
 //! Compiled models live in `~/Library/Caches/wavo/`, outside the Hugging Face cache:
 //!
@@ -47,7 +47,7 @@ use crate::{Api, Device, DeviceKind, Error, Kernels, PrepareStep, Result};
 /// audio is split at pauses into pieces of up to this.
 pub const WINDOW: usize = 15 * 16000;
 /// Bumped whenever a program changes, so models compiled by an older wavo are rebuilt.
-const GRAPH: u32 = 2;
+const GRAPH: u32 = 4;
 
 /// Writes a family's encoder into the program and returns its outputs.
 pub type Build = fn(&Gguf, &mut Program) -> Result<Vec<Var>>;

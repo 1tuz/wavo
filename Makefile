@@ -45,12 +45,13 @@ clean:
 # Every model's full name, from hub::MODELS.
 ALL_MODELS := $(shell sed -n 's/.*full_name: "\([^"]*\)".*/\1/p' src/hub/mod.rs)
 # `make models` and `make test` (and CI) take only the smoke models, by these names in
-# tests/models.rs: one per family, plus English-only Parakeet v2 next to multilingual v3.
+# tests/models.rs: one per family, plus English-only Parakeet v2 next to multilingual v3, and the
+# voice activity detector.
 # `make test-all` covers them all. CI caches the downloads under a key made from this line, so
 # keep it on one line.
-MODELS := gigaam-v3-e2e-rnnt parakeet-tdt-0.6b-v3 parakeet-tdt-0.6b-v2 whisper-tiny moonshine-tiny Nemotron-3-Diarization
-SMOKE_TESTS := gigaam_v3_e2e_rnnt gigaam_v3_e2e_rnnt_cpu parakeet_tdt_v3 parakeet_tdt_v2 whisper_tiny moonshine_tiny nemotron_diarization nemotron_diarization_cpu
-REFERENCE_REV := 5bb2deb2a4afb1fd50534ecb51cfcb521ef94944
+MODELS := gigaam-v3-e2e-rnnt parakeet-tdt-0.6b-v3 parakeet-tdt-0.6b-v2 whisper-tiny moonshine-tiny Nemotron-3-Diarization gigaam-vad
+SMOKE_TESTS := gigaam_v3_e2e_rnnt gigaam_v3_e2e_rnnt_cpu parakeet_tdt_v3 parakeet_tdt_v2 whisper_tiny moonshine_tiny nemotron_diarization nemotron_diarization_cpu gigaam_vad gigaam_vad_cpu
+REFERENCE_REV := fcdf11ce393741db1bf7a84c9d3b6d74c6684866
 # Whisper has segment timestamps only: TIMESTAMPS=segment; Moonshine none: TIMESTAMPS=none.
 TIMESTAMPS := token
 
@@ -78,7 +79,7 @@ samples:
 		&& git -C 3rd/transcribe.cpp sparse-checkout set samples \
 		&& git -C 3rd/transcribe.cpp checkout -q --detach $(REFERENCE_REV); }
 
-# The Hebrew clips transcribe.cpp lacks, from FLEURS into 3rd/samples/ (see the script).
+# The FLEURS clips transcribe.cpp lacks, into 3rd/samples/ (see the script).
 samples-he:
 	scripts/samples-he.sh
 

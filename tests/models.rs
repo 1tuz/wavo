@@ -1,9 +1,11 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/wavo
 //! Transcripts must match the reference fixtures (`make fixtures`) exactly: text, every token piece
 //! and its start time (for Whisper every segment's text and start); a diarization model's turns,
-//! its speaker segments. Every GGUF must list the
+//! its speaker segments; the voice activity detector's speech segments. Every GGUF must list the
 //! languages `hub::MODELS` gives its model. Missing models or samples fail the test. A sample
-//! `<clip>+lang=<code>` is `<clip>` transcribed with `Options::language` set to `<code>`. On macOS
+//! `<clip>+lang=<code>` is `<clip>` transcribed with `Options::language` set to `<code>`, and
+//! `<clip>+hotwords=<list>` with `Options::hotwords` from `tests/fixtures/hotwords/<list>.txt`, a
+//! term per line, and `<clip>+clean` with `Options::clean`. On macOS
 //! the Neural Engine runs the Parakeet and GigaAM models too, in agreement with the fixtures rather
 //! than exactly (`check_ane`).
 //!
@@ -12,26 +14,18 @@
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// One model at a time: they share the GPU anyway, and several large ones at once overrun the
 /// memory of an 8 GB card.
 static GPU: Mutex<()> = Mutex::new(());
 
-/// The GGUF of `name` in the Hugging Face cache (`make models`), in its repository in
-/// `hub::MODELS`, with the root resolved as `wavo::hub::Hub::new` does (`src/hub/cache.rs`).
+/// The GGUF of `name` in the Hugging Face cache (`make models`): the revision `hub::MODELS` pins,
+/// as `wavo` finds it.
 fn model_path(name: &str) -> PathBuf {
-  let var = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-  let user = || var("HOME").or_else(|| var("USERPROFILE")).unwrap_or_default();
-  let cache = || var("XDG_CACHE_HOME").unwrap_or_else(|| user().join(".cache"));
-  let home = || var("HF_HOME").unwrap_or_else(|| cache().join("huggingface"));
-  let hub = var("HF_HUB_CACHE").or_else(|| var("HUGGINGFACE_HUB_CACHE"));
-  let hub = hub.unwrap_or_else(|| home().join("hub"));
-  let model = wavo::hub::lookup(name).unwrap();
-  let repo = hub.join(format!("models--{}", model.repo().replace('/', "--")));
-  let rev = std::fs::read_to_string(repo.join("refs/main"))
-    .unwrap_or_else(|e| panic!("{name} is not downloaded, run `make models MODELS={name}`: {e}"));
-  repo.join("snapshots").join(rev.trim()).join(model.file())
+  let hub = wavo::hub::Hub::new();
+  let path = hub.find(name);
+  path.unwrap_or_else(|| panic!("{name} is not in {hub}, run `make models MODELS={name}`"))
 }
 
 /// A test clip: `3rd/samples/` has the ones transcribe.cpp's `samples/` lacks (`make samples-he`).
@@ -47,7 +41,10 @@ fn read_sample(sample: &str) -> Vec<f32> {
 fn read_wav(path: &Path) -> Vec<f32> {
   let mut wav = hound::WavReader::open(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
   assert_eq!((wav.spec().channels, wav.spec().sample_rate), (1, 16000), "{path:?}");
-  wav.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect()
+  match wav.spec().sample_format {
+    hound::SampleFormat::Float => wav.samples::<f32>().map(Result::unwrap).collect(),
+    hound::SampleFormat::Int => wav.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect(),
+  }
 }
 
 /// Text and `(piece, start ms)` tokens from the block `## <sample>` of `tests/fixtures/<name>.txt`,
@@ -96,16 +93,18 @@ fn check_languages(name: &str, model: &wavo::Model) {
   let takes = model.transcribe_with(&[], &options).is_ok();
   assert_eq!(model.takes_language(), takes, "{name}: takes_language");
   // `detect_language`: a ranking for multilingual Whisper, the sole language of a model of one,
-  // nothing for Parakeet v3; the transcript names the same language.
+  // nothing for Parakeet v3, Cohere Transcribe and Qwen3-ASR, which can be told one but don't rank
+  // the ones they hear (Qwen3-ASR names it with speech); the transcript of nothing names the same.
   let ranked = model.detect_language(&[]).unwrap();
   let language = model.transcribe(&[]).unwrap().language;
+  let cohere = matches!(wavo::hub::lookup(name).unwrap().family, "Cohere" | "Qwen3-ASR");
   match codes {
     [only] => {
       assert_eq!(ranked.len(), 1, "{name}: detect_language");
       assert_eq!((ranked[0].code.as_str(), ranked[0].probability), (only.as_str(), 1.0));
       assert_eq!(language.as_deref(), Some(only.as_str()), "{name}: language");
     }
-    _ if model.takes_language() => {
+    _ if model.takes_language() && !cohere => {
       let sum: f32 = ranked.iter().map(|l| l.probability).sum();
       assert!(ranked.len() == codes.len() && (sum - 1.0).abs() < 1e-3, "{name}: sum {sum}");
     }
@@ -128,6 +127,26 @@ fn detect(name: &str, expected: &[(&str, &str)]) {
   }
 }
 
+/// The clip of a sample and its options: `<clip>+lang=<code>`, `<clip>+hotwords=<list>` or
+/// `<clip>+clean`.
+fn options(sample: &str) -> (&str, wavo::Options) {
+  let mut options = wavo::Options::default();
+  let Some((clip, option)) = sample.split_once('+') else { return (sample, options) };
+  match option.split_once('=') {
+    Some(("lang", code)) => options.language = Some(code.to_string()),
+    Some(("hotwords", list)) => {
+      let path = format!("{}/tests/fixtures/hotwords/{list}.txt", env!("CARGO_MANIFEST_DIR"));
+      let terms = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+      let terms = terms.lines().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+      options.hotwords = terms.collect();
+    }
+    None if option == "clean" => options.clean = true,
+    _ => panic!("{sample}: an option other than lang=, hotwords= and clean"),
+  }
+
+  (clip, options)
+}
+
 /// Kernels round differently, so a token's start may land one encoder frame away; text may not.
 const START_SLACK_MS: u32 = 80;
 
@@ -137,30 +156,33 @@ fn check(name: &str, samples: &[&str]) {
 
 /// `check` on `backend`.
 fn check_on(name: &str, backend: wavo::Backend, samples: &[&str]) {
-  if wavo::hub::lookup(name).unwrap().diarization() {
+  let m = wavo::hub::lookup(name).unwrap();
+  if m.diarization() {
     return check_turns(name, backend, samples);
+  }
+
+  if m.vad() {
+    return check_speech(name, backend, samples);
   }
 
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
   let model = wavo::Model::load_with(model_path(name), backend).unwrap();
   check_languages(name, &model);
+
   for sample in samples {
-    let (clip, language) = match sample.split_once("+lang=") {
-      Some((clip, code)) => (clip, Some(code.to_string())),
-      None => (*sample, None),
-    };
+    let (clip, options) = options(sample);
     let pcm = read_sample(clip);
     let (text, tokens, segments) = read_fixture(name, sample);
-    let mut options = wavo::Options::default();
-    options.language = language;
     let got = model.transcribe_with(&pcm, &options).unwrap();
     assert_eq!(got.text, text, "{name} {sample}: text");
+
     let Some(tokens) = tokens else {
       // Text only (Moonshine): the pieces make the text, but for one leading space.
       let joined: String = got.tokens.iter().map(|t| t.piece.replace('▁', " ")).collect();
       assert_eq!(joined.strip_prefix(' ').unwrap_or(&joined), text, "{name} {sample}: pieces");
       continue;
     };
+
     let mut got: Vec<(String, u32)> =
       got.tokens.into_iter().map(|t| (t.piece.replace('▁', " "), t.start_ms)).collect();
     if segments {
@@ -172,9 +194,11 @@ fn check_on(name: &str, backend: wavo::Backend, samples: &[&str]) {
           _ => joined.push((piece, start)),
         }
       }
+
       let trim = |s: String| s.trim_matches([' ', '\t', '\n', '\r']).to_string();
       got = joined.into_iter().map(|(text, start)| (trim(text), start)).collect();
     }
+
     let close =
       |(a, b): (&(String, u32), &(String, u32))| a.0 == b.0 && a.1.abs_diff(b.1) <= START_SLACK_MS;
     let same = got.len() == tokens.len() && got.iter().zip(&tokens).all(close);
@@ -234,6 +258,47 @@ fn read_turns(name: &str, sample: &str) -> Vec<(u32, u32, u32)> {
   want
 }
 
+/// Each sample's speech segments at a limit of 25 s have the bounds of its block within one frame
+/// (40 ms): arithmetic tips probabilities near the thresholds. The blocks are GigaAM's own
+/// `segment_audio_file` (salute-developers/GigaAM at e9bbf2e, torch on the CPU), written by
+/// `scripts/fixtures-gigaam-vad.py`: `segments: N`, then lines `  [   0.120 ->    2.400]` in
+/// seconds.
+fn check_speech(name: &str, backend: wavo::Backend, samples: &[&str]) {
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let vad = wavo::Vad::load_with(model_path(name), backend).unwrap();
+  let ms = |r: &std::ops::Range<usize>| ((r.start / 16) as u32, (r.end / 16) as u32);
+  for sample in samples {
+    let got: Vec<(u32, u32)> =
+      vad.speech(&read_sample(sample), 25_000).unwrap().iter().map(ms).collect();
+    let want = read_segments(name, sample);
+    let close =
+      |(a, b): (&(u32, u32), &(u32, u32))| a.0.abs_diff(b.0) <= 40 && a.1.abs_diff(b.1) <= 40;
+    let same = got.len() == want.len() && got.iter().zip(&want).all(close);
+    assert!(same, "{name} {sample}: segments\n got {got:?}\nwant {want:?}");
+  }
+}
+
+/// `(start ms, end ms)` of a block of speech segments.
+fn read_segments(name: &str, sample: &str) -> Vec<(u32, u32)> {
+  let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.txt"));
+  let fixture = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+  let header = format!("## {sample}");
+  let mut lines = fixture.lines().skip_while(|l| *l != header);
+  assert!(lines.next().is_some(), "{path:?}: no {header}");
+  let mut lines = lines.take_while(|l| !l.starts_with("## ")).filter(|l| !l.is_empty());
+  let count = lines.next().and_then(|l| l.strip_prefix("segments: ")).expect("count");
+  let ms = |s: &str| (s.trim().parse::<f64>().unwrap() * 1000.0).round() as u32;
+  let want: Vec<(u32, u32)> = lines
+    .map(|line| {
+      let times = line.trim().strip_prefix('[').and_then(|l| l.strip_suffix(']')).unwrap();
+      let (start, end) = times.split_once("->").unwrap();
+      (ms(start), ms(end))
+    })
+    .collect();
+  assert_eq!(want.len(), count.parse::<usize>().unwrap(), "{path:?}: {sample}: count");
+  want
+}
+
 /// A clip played twice, past 1.5 times the model's `max_audio_ms`, fails with `AudioTooLong`.
 fn too_long(name: &str, sample: &str) {
   let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
@@ -241,6 +306,17 @@ fn too_long(name: &str, sample: &str) {
   let pcm = read_sample(sample).repeat(2);
   let got = model.transcribe(&pcm);
   assert!(matches!(got, Err(wavo::Error::AudioTooLong { .. })), "{name} {sample}: {got:?}");
+}
+
+/// Digital silence of 0.3–5 s gives no text: GigaAM v4 wrote "Ohh." in 0.3 s and "They are the
+/// first time." in 1 s while the decoder lowered blank up to the first token, however late.
+fn silence(name: &str) {
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let model = wavo::Model::load_with(model_path(name), wavo::Backend::Gpu).unwrap();
+  for ms in [300, 1_000, 5_000] {
+    let got = model.transcribe(&vec![0.0; ms * 16]).unwrap().text;
+    assert!(got.is_empty(), "{name}: {ms} ms of silence: {got:?}");
+  }
 }
 
 /// `transcribe_long` on a clip repeated past 40 s, in pieces of up to 15 s: the callback gets
@@ -300,6 +376,62 @@ fn long(name: &str, sample: &str, chars: bool) {
   assert_eq!(calls, 1, "{name} {sample}: calls after Break");
 }
 
+/// `transcribe_long` with the voice activity detector, on a clip three times between silence and
+/// noise, in pieces of up to 20 s: the pieces are the detector's speech at that limit, a segment
+/// each for GigaAM (`joined` false), else consecutive segments joined up to it; each is the
+/// transcript `transcribe` gives its audio, with token times in its segments of the whole; the
+/// pieces make the transcript; and silence and noise give no pieces.
+fn long_vad(name: &str, sample: &str, joined: bool) {
+  type Ranges = Vec<std::ops::Range<usize>>;
+
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let model = wavo::Model::load_with(model_path(name), wavo::Backend::Gpu).unwrap();
+  let vad = wavo::Vad::load_with(model_path("gigaam-vad"), wavo::Backend::Gpu).unwrap();
+  let (clip, noise, silence) = (read_sample(sample), read_sample("noise"), vec![0.0; 16_000 * 3]);
+  let pcm = [&silence[..], &clip, &noise, &clip, &silence, &clip, &silence].concat();
+  let speech = vad.speech(&pcm, 20_000).unwrap();
+  let mut options = wavo::Options::default();
+  (options.window_ms, options.vad) = (Some(20_000), Some(Arc::new(vad)));
+
+  let mut want: Vec<Ranges> = Vec::new();
+  let len = |p: &Ranges| p.iter().map(|r| r.len()).sum::<usize>();
+  for r in speech {
+    match want.last_mut() {
+      Some(p) if joined && len(p) + r.len() <= 16 * 20_000 => p.push(r),
+      _ => want.push(vec![r]),
+    }
+  }
+
+  let n = want.len();
+  assert!(n >= 2, "{name} {sample}: {n} pieces");
+  let mut pieces = Vec::new();
+  let got = model.transcribe_long(&pcm, &options, |p| {
+    pieces.push((p.index, p.count, p.start_ms, p.transcript.clone()));
+    ControlFlow::Continue(())
+  });
+  let got = got.unwrap();
+  assert_eq!(pieces.len(), n, "{name} {sample}: pieces");
+  let mut text = Vec::new();
+  let tokens = |t: &wavo::Transcript| t.tokens.iter().map(|t| t.piece.clone()).collect::<Vec<_>>();
+  for (i, ((index, count, start_ms, piece), ranges)) in pieces.into_iter().zip(&want).enumerate() {
+    let at = format!("{name} {sample}: piece {i}");
+    assert_eq!((index, count, start_ms), (i, n, (ranges[0].start / 16) as u32), "{at}");
+    let audio: Vec<f32> = ranges.iter().flat_map(|r| &pcm[r.clone()]).copied().collect();
+    let alone = model.transcribe(&audio).unwrap();
+    assert_eq!((&piece.text, tokens(&piece)), (&alone.text, tokens(&alone)), "{at}");
+    // A token past the end of its segment's audio counts in it, as in the last one.
+    let ms = |r: &std::ops::Range<usize>| r.start / 16..=r.end / 16 + START_SLACK_MS as usize;
+    let within = |t: &wavo::Token| ranges.iter().any(|r| ms(r).contains(&(t.start_ms as usize)));
+    assert!(piece.tokens.iter().all(within), "{at}: token times");
+    text.extend((!piece.text.is_empty()).then_some(piece.text));
+  }
+
+  assert_eq!(got.text, text.join(" "), "{name} {sample}: joined");
+  let quiet = [&silence[..], &noise, &silence].concat();
+  let none = model.transcribe_long(&quiet, &options, |_| panic!("{name}: a piece of silence"));
+  assert!(none.unwrap().text.is_empty(), "{name}: silence and noise");
+}
+
 /// Neural Engine agreement. F16 activations, 8-bit weights and arithmetic that differs between
 /// chip generations change a word now and then, drop a comma or move a token by a frame or two,
 /// so per clip, against the fixture when it fits the 15 s window, else against the GPU's
@@ -310,8 +442,11 @@ fn long(name: &str, sample: &str, chars: bool) {
 /// - of the word tokens that align with the expected ones, at least 95% start within two encoder
 ///   frames of them.
 ///
+/// And on silence and faint noise of 0.3–15 s, padded to the window, no more words than the GPU
+/// says (GigaAM v4 hears "Okay." in 0.3 s of noise on both).
+///
 /// Prepares the model first (15–40 s the first time), and fails on a Mac without a Neural
-/// Engine. The corpus check that goes with it is `make compare BACKEND=ane` (agents.md).
+/// Engine. The corpus check that goes with it is `scripts/wer.py run --backend ane` (AGENTS.md).
 #[cfg(target_os = "macos")]
 fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
   use wavo::{Backend, DeviceKind, Model};
@@ -324,7 +459,7 @@ fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
   let ane = Model::load_with(&path, Backend::NeuralEngine).unwrap();
   assert_eq!(ane.device().kind, DeviceKind::NeuralEngine);
   let window = ane.max_audio_ms().unwrap();
-  let mut gpu = None;
+  let gpu = Model::load_with(&path, Backend::Gpu).unwrap();
   let tokens = |t: &wavo::Transcript| -> Tokens {
     t.tokens.iter().map(|t| (t.piece.replace('▁', " "), t.start_ms)).collect()
   };
@@ -337,15 +472,31 @@ fn check_ane(name: &str, frame_ms: u32, samples: &[&str]) {
   let word_tokens = |v: &Tokens| -> Tokens {
     v.iter().filter(|t| !bare(&t.0).is_empty()).map(|t| (t.0.to_lowercase(), t.1)).collect()
   };
+  let mut seed = 1u32;
+  for ms in [300, 1_000, 5_000, 15_000] {
+    for amplitude in [0.0, 0.003] {
+      let pcm: Vec<f32> = (0..ms * 16)
+        .map(|_| {
+          seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+          amplitude * (seed as f32 / u32::MAX as f32 * 2.0 - 1.0)
+        })
+        .collect();
+      let (got, want) = (ane.transcribe(&pcm).unwrap().text, gpu.transcribe(&pcm).unwrap().text);
+      let at = format!("{name}: {ms} ms of noise at {amplitude}");
+      assert!(words(&got).len() <= words(&want).len(), "{at}: {got:?}, on the GPU {want:?}");
+    }
+  }
+
   for sample in samples {
     let at = format!("{name} {sample}");
     let pcm = read_sample(sample);
     let pieces: Vec<(String, Tokens, wavo::Transcript)> = if pcm.len() / 16 <= window as usize {
       let (text, want, _) = read_fixture(name, sample);
-      vec![(text, want.unwrap(), ane.transcribe(&pcm).unwrap())]
+      // Fixtures without token times (Cohere): the GPU's tokens, which match them.
+      let want = want.unwrap_or_else(|| tokens(&gpu.transcribe(&pcm).unwrap()));
+      vec![(text, want, ane.transcribe(&pcm).unwrap())]
     } else {
       // `transcribe_long`'s pieces stay within the window even when asked for longer ones.
-      let gpu = gpu.get_or_insert_with(|| Model::load_with(&path, Backend::Gpu).unwrap());
       let mut options = wavo::Options::default();
       options.window_ms = Some(u32::MAX);
       let mut got = Vec::new();
@@ -470,6 +621,16 @@ fn gigaam_v3_e2e_rnnt() {
   check("gigaam-v3-e2e-rnnt", GIGAAM);
   too_long("gigaam-v3-e2e-rnnt", "ru-long");
   long("gigaam-v3-e2e-rnnt", "ru", false);
+  long_vad("gigaam-v3-e2e-rnnt", "ru-short", false);
+}
+
+// Hotwords: GigaAM writes "Wildcart" without them (transcribe.cpp ignores them for GigaAM, so the
+// block with them is wavo's own). ru-wild-card comes from make samples-he.
+#[test]
+fn gigaam_v3_e2e_rnnt_hotwords() {
+  let samples = &["ru-wild-card", "ru-wild-card+hotwords=fleurs-ru"];
+  check_on("gigaam-v3-e2e-rnnt", wavo::Backend::Gpu, samples);
+  check_on("gigaam-v3-e2e-rnnt", wavo::Backend::Cpu, samples);
 }
 
 #[test]
@@ -497,6 +658,25 @@ fn gigaam_multilingual_large_ctc() {
   long("gigaam-multilingual-large-ctc", "ru", true);
 }
 
+// GigaAM's Zapformer models: v4 knows English too, Multilingual-v2 20 more languages.
+const GIGAAM_V4: &[&str] = &["jfk", "ru", "ru-short", "ru-long"];
+const GIGAAM_ML2: &[&str] = &["german", "jfk", "ru", "ru-short", "ru-long"];
+
+#[test]
+fn gigaam_v4_e2e_rnnt() {
+  check("gigaam-v4-e2e-rnnt", GIGAAM_V4);
+  too_long("gigaam-v4-e2e-rnnt", "ru-long");
+  long("gigaam-v4-e2e-rnnt", "ru", false);
+  silence("gigaam-v4-e2e-rnnt");
+}
+
+#[test]
+fn gigaam_multilingual_v2_e2e_rnnt() {
+  check("gigaam-multilingual-v2-e2e-rnnt", GIGAAM_ML2);
+  too_long("gigaam-multilingual-v2-e2e-rnnt", "ru-long");
+  long("gigaam-multilingual-v2-e2e-rnnt", "ru", true);
+}
+
 // The CPU computes in f32 as the GPU does, in another order: the fixtures hold all the same.
 #[test]
 fn gigaam_v3_e2e_rnnt_cpu() {
@@ -516,6 +696,16 @@ fn gigaam_v3_rnnt_cpu() {
 #[test]
 fn gigaam_v3_ctc_cpu() {
   check_on("gigaam-v3-ctc", wavo::Backend::Cpu, GIGAAM);
+}
+
+#[test]
+fn gigaam_v4_e2e_rnnt_cpu() {
+  check_on("gigaam-v4-e2e-rnnt", wavo::Backend::Cpu, GIGAAM_V4);
+}
+
+#[test]
+fn gigaam_multilingual_v2_e2e_rnnt_cpu() {
+  check_on("gigaam-multilingual-v2-e2e-rnnt", wavo::Backend::Cpu, GIGAAM_ML2);
 }
 
 #[test]
@@ -554,38 +744,63 @@ fn gigaam_multilingual_large_ctc_ane() {
   check_ane("gigaam-multilingual-large-ctc", 40, &["ru", "ru-short", "ru-long", "jfk"]);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn gigaam_v4_e2e_rnnt_ane() {
+  check_ane("gigaam-v4-e2e-rnnt", 40, GIGAAM_V4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gigaam_multilingual_v2_e2e_rnnt_ane() {
+  check_ane("gigaam-multilingual-v2-e2e-rnnt", 40, GIGAAM_ML2);
+}
+
+// The `+hotwords=` blocks stay off the Neural Engine, which is held to its own tolerances.
+const PARAKEET_V2: &[&str] =
+  &["jfk", "dots", "jobs-silence", "jobs-silence+hotwords=product-names"];
+const PARAKEET_V3: &[&str] = &["jfk", "ru-short", "uk-short", "uk-short+hotwords=fleurs-uk"];
+const ULTRA: &[&str] = &[
+  "jfk",
+  "ru-short",
+  "uk-long",
+  "jobs-silence",
+  "uk-long+hotwords=fleurs-uk",
+  "jobs-silence+hotwords=product-names",
+];
+
 #[test]
 fn parakeet_tdt_v2() {
-  check("parakeet-tdt-0.6b-v2", ENGLISH);
+  check("parakeet-tdt-0.6b-v2", PARAKEET_V2);
 }
 
 #[test]
 fn parakeet_tdt_v3() {
-  check("parakeet-tdt-0.6b-v3", &["jfk", "ru-short", "uk-short"]);
+  check("parakeet-tdt-0.6b-v3", PARAKEET_V3);
   long("parakeet-tdt-0.6b-v3", "jfk", false);
+  long_vad("parakeet-tdt-0.6b-v3", "jfk", true);
 }
 
 // uk-long (29 s) is within the 30 s that transcribe.cpp takes in one pass; past them its VAD head
 // splits the audio, which wavo doesn't.
 #[test]
 fn parakeet_ultra() {
-  check("parakeet-ultra", &["jfk", "ru-short", "uk-long", "jobs-silence"]);
+  check("parakeet-ultra", ULTRA);
 }
 
 #[test]
 fn parakeet_tdt_v2_cpu() {
-  check_on("parakeet-tdt-0.6b-v2", wavo::Backend::Cpu, ENGLISH);
+  check_on("parakeet-tdt-0.6b-v2", wavo::Backend::Cpu, PARAKEET_V2);
 }
 
 #[test]
 fn parakeet_tdt_v3_cpu() {
-  check_on("parakeet-tdt-0.6b-v3", wavo::Backend::Cpu, &["jfk", "ru-short", "uk-short"]);
+  check_on("parakeet-tdt-0.6b-v3", wavo::Backend::Cpu, PARAKEET_V3);
 }
 
 #[test]
 fn parakeet_ultra_cpu() {
-  let samples = &["jfk", "ru-short", "uk-long", "jobs-silence"];
-  check_on("parakeet-ultra", wavo::Backend::Cpu, samples);
+  check_on("parakeet-ultra", wavo::Backend::Cpu, ULTRA);
 }
 
 #[cfg(target_os = "macos")]
@@ -726,6 +941,66 @@ fn moonshine_base() {
   too_long("moonshine-base", "dots");
 }
 
+// English, a clip past 35 s cut in two, Chinese told, silence.
+const COHERE: &[&str] = &[
+  "jfk",
+  "dots",
+  "zh-short+lang=zh",
+  "jobs-silence",
+  "turn-uncertain-en",
+  "turn-uncertain-en+clean",
+];
+
+#[test]
+fn cohere_transcribe_2_nano() {
+  check("cohere-transcribe-2.0-nano", COHERE);
+}
+
+#[test]
+fn cohere_transcribe_2() {
+  check("cohere-transcribe-2.0", COHERE);
+}
+
+// English, Chinese heard and told, Cantonese, a clip past 30 s, hotwords, then silence without
+// them: the prompt's prefix changes twice.
+const QWEN3_ASR: &[&str] = &[
+  "jfk",
+  "zh-short",
+  "zh-short+lang=zh",
+  "yue",
+  "dots",
+  "product-names+hotwords=product-names",
+  "jobs-silence",
+];
+
+#[test]
+fn qwen3_asr_0_6b() {
+  check("Qwen3-ASR-0.6B", QWEN3_ASR);
+  heard("Qwen3-ASR-0.6B", &[("jfk", "en"), ("zh-short", "zh"), ("yue", "yue")]);
+}
+
+#[test]
+fn qwen3_asr_1_7b() {
+  check("Qwen3-ASR-1.7B", QWEN3_ASR);
+  heard("Qwen3-ASR-1.7B", &[("jfk", "en"), ("zh-short", "zh"), ("yue", "yue")]);
+}
+
+/// The language the transcript of each sample names, untold, is the expected one.
+fn heard(name: &str, expected: &[(&str, &str)]) {
+  let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+  let model = wavo::Model::load_with(model_path(name), wavo::Backend::Gpu).unwrap();
+  for &(sample, code) in expected {
+    let language = model.transcribe(&read_sample(sample)).unwrap().language;
+    assert_eq!(language.as_deref(), Some(code), "{name} {sample}");
+  }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cohere_transcribe_2_nano_ane() {
+  check_ane("cohere-transcribe-2.0-nano", 80, &["jfk", "dots", "jobs-silence"]);
+}
+
 // The blocks are wavo's own turns on the M5's GPU, not parakeet.cpp's: wavo chunks the audio as the
 // model card's offline config does (30.4 s ahead), parakeet.cpp as the GGUF does (21.12 s, nothing
 // ahead), which lowers AMI's DER and puts dots-full 214 to 218 of its 21585 speech frames from
@@ -818,6 +1093,39 @@ fn moonshine_tiny_cpu() {
 #[test]
 fn moonshine_base_cpu() {
   check_on("moonshine-base", wavo::Backend::Cpu, ENGLISH);
+}
+
+#[test]
+fn cohere_transcribe_2_nano_cpu() {
+  check_on("cohere-transcribe-2.0-nano", wavo::Backend::Cpu, COHERE);
+}
+
+#[test]
+fn cohere_transcribe_2_cpu() {
+  check_on("cohere-transcribe-2.0", wavo::Backend::Cpu, COHERE);
+}
+
+#[test]
+fn qwen3_asr_0_6b_cpu() {
+  check_on("Qwen3-ASR-0.6B", wavo::Backend::Cpu, QWEN3_ASR);
+}
+
+#[test]
+fn qwen3_asr_1_7b_cpu() {
+  check_on("Qwen3-ASR-1.7B", wavo::Backend::Cpu, QWEN3_ASR);
+}
+
+// Speech in silence, noise, a clip past the limit and minutes of talk.
+const VAD: &[&str] = &["jfk", "jobs-silence", "noise", "ru-long", "german", "dots-full"];
+
+#[test]
+fn gigaam_vad() {
+  check("gigaam-vad", VAD);
+}
+
+#[test]
+fn gigaam_vad_cpu() {
+  check_on("gigaam-vad", wavo::Backend::Cpu, VAD);
 }
 
 #[test]

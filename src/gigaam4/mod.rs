@@ -15,6 +15,7 @@ use crate::error::{Result, bail};
 use crate::gguf::Gguf;
 use crate::gigaam::decoder::Decoder;
 use crate::gigaam::frontend::Frontend;
+use crate::hotwords::{self, Boost};
 use crate::sentencepiece::Tokenizer;
 use crate::{Token, Transcript};
 
@@ -45,7 +46,8 @@ impl GigaamV4 {
     }
     let tok = Tokenizer::new(&vocab);
     let frontend = Frontend::new(g, cfg.mels)?;
-    let decoder = Decoder::new(g, cfg.hidden, cfg.joint, cfg.classes, blank)?;
+    // Keep the legacy converter's timing. A mid-phrase blank penalty moves token boundaries.
+    let decoder = Decoder::new(g, cfg.hidden, cfg.joint, cfg.classes, blank, 0.0)?;
     let backend = Backend::new(
       target,
       |gpu| gpu::Encoder::new(gpu, g, cfg.clone()),
@@ -58,7 +60,11 @@ impl GigaamV4 {
     self.backend.device()
   }
 
-  pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
+  pub fn boost(&self, terms: &[String]) -> Option<Boost> {
+    hotwords::build(&self.tok, terms, crate::gigaam::BOOST_SHORT, 0)
+  }
+
+  pub fn transcribe(&self, pcm: &[f32], boost: Option<&Boost>) -> Result<Transcript> {
     let mel = self.frontend.compute(pcm);
     if mel.is_empty() {
       return Ok(Transcript::default());
@@ -69,7 +75,7 @@ impl GigaamV4 {
       Backend::Cpu(encoder) => encoder.run(&mel)?,
     };
     let (ids, frames): (Vec<usize>, Vec<u32>) =
-      self.decoder.decode(&enc).into_iter().map(|(id, frame)| (id as usize, frame)).unzip();
+      self.decoder.decode(&enc, boost).into_iter().map(|(id, frame)| (id as usize, frame)).unzip();
     let pieces = self.tok.pieces(&ids);
     let text = text(&pieces);
     let tokens = ids

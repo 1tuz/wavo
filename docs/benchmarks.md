@@ -23,6 +23,33 @@ How fast each engine gives you the text. Every engine runs the same model on the
 | transcribe.cpp 0.4.1 | GPU | 0.07s | 262× | 221J |
 | sherpa-onnx 2.0.1 | CPU | 0.48s | 59× | 992J |
 
+## Cohere Transcribe 2 nano, English
+
+| Engine | On | 5s phrase | Long audio | Energy |
+|---|---|---:|---:|---:|
+| wavo | ANE | 0.23s | 92× | 231J |
+| wavo | GPU | 0.17s | 69× | 385J |
+| transcribe.cpp 0.6.0 | GPU | 0.17s | 68× | 486J |
+| mlx-audio 0.6.10 | GPU | 0.45s | 63× | 478J |
+
+transcribe.cpp runs with `--timestamps segment`: by default it also times each word, which wavo doesn't do for Cohere yet. mlx-audio runs the model in 8-bit MLX. wavo on the ANE runs the encoder there in int8 and the decoder on the GPU. Measured on a MacBook Pro with an Apple M2 and 24GB, macOS 27.
+
+## Qwen3-ASR 0.6B, English
+
+| Engine | On | 5s phrase | Long audio | Energy |
+|---|---|---:|---:|---:|
+| transcribe.cpp 0.6.0 | GPU | 0.49s | 19× | 2137J |
+| wavo | GPU | 0.54s | 19× | 1536J |
+
+## Qwen3-ASR 1.7B, English
+
+| Engine | On | 5s phrase | Long audio | Energy |
+|---|---|---:|---:|---:|
+| transcribe.cpp 0.6.0 | GPU | 0.89s | 9× | 4699J |
+| wavo | GPU | 1.20s | 8× | 3701J |
+
+Neither is told the language. Measured on a MacBook Pro with an Apple M2 and 24GB, macOS 27.
+
 ## Other machines
 
 wavo on an NVIDIA RTX 4060 under Windows 11: Parakeet v3 runs at 124×, GigaAM v3 at 291×.
@@ -59,3 +86,30 @@ Who speaks when in AMI's 16 test meetings: 9.1h of headset mix, 3–4 people eac
 - Nemotron 3 Diarization tells at most 8 speakers apart. NVIDIA trained it on AMI's train and dev meetings, not test, and on VoxConverse, so VoxConverse is left out.
 
 Measured on a MacBook Air with an Apple M5 and 32GB, macOS 27. Rerun it with `scripts/diarization.py run`. The raw numbers are in [results/](../results).
+
+## Hotwords
+
+How `--hotwords` changes the text on FLEURS's test sets, in English and Russian. A clip's rare words are the words of its transcript outside the language's 5000 most common ([wordfreq](https://github.com/rspeer/wordfreq)), as Le et al. 2021 build LibriSpeech's biasing lists. Each clip goes through three times: with no list, with its own list (its rare words, then rare words of other clips up to 100 terms), and with 100 distractors (rare words of other clips, none in its transcript).
+
+| Model | Language | Rare words | B-WER | B-WER, own list | WER | WER, own list | WER, distractors | False words |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `parakeet-v3` | English | 1094 | 12.2% | 9.9% | 4.56% | 4.17% | 4.59% (+0.00 to +0.07) | 0.14 |
+| `parakeet-v3` | Russian | 2737 | 8.3% | 4.8% | 5.46% | 4.10% | 5.47% (-0.03 to +0.06) | 0.26 |
+| `parakeet-ultra` | English | 1094 | 9.2% | 7.7% | 3.64% | 3.41% | 3.64% (+0.00 to +0.00) | 0.00 |
+| `parakeet-ultra` | Russian | 2737 | 6.8% | 4.1% | 4.65% | 3.64% | 4.71% (+0.00 to +0.12) | 0.13 |
+| `parakeet-v2` | English | 1094 | 8.9% | 5.9% | 3.57% | 3.08% | 3.58% (-0.07 to +0.09) | 0.42 |
+| `gigaam-v3` | Russian | 2737 | 6.8% | 4.8% | 4.56% | 3.84% | 4.58% (-0.03 to +0.05) | 0.26 |
+| `gigaam-v3-rnnt` | Russian | 2737 | 5.3% | 4.0% | 6.80% | 6.33% | 6.81% (+0.00 to +0.04) | 0.26 |
+| `gigaam-v4` | Russian | 2737 | 4.0% | 2.9% | 3.15% | 2.78% | 3.17% (-0.03 to +0.08) | 0.13 |
+| `gigaam-v4` | English | 1094 | 11.7% | 8.8% | 4.58% | 4.10% | 4.56% (-0.04 to +0.00) | 0.14 |
+| `gigaam-multilingual-v2` | Russian | 2737 | 3.9% | 2.3% | 2.89% | 2.33% | 2.89% (+0.00 to +0.00) | 0.00 |
+| `gigaam-multilingual-v2` | English | 1094 | 11.2% | 9.4% | 4.52% | 4.26% | 4.55% (-0.06 to +0.10) | 0.56 |
+
+- B-WER: the word error rate on the clips' rare words; WER: on all words, after Whisper's normalizer.
+- Distractors: the WER with a list of 100 words that aren't spoken, and in brackets the 95% interval of its change from no list (a paired bootstrap over clips).
+- False words: words of the list written that the transcript lacks, per 1000 words, with distractors.
+- The numbers are of the odd sentences. The even ones set the bonus a matched piece earns, the highest tried whose distractors kept the interval's upper end within +0.1: 3.0 for Parakeet, as transcribe.cpp (on `parakeet-v2` it reaches +0.11); 2.0 for `gigaam-v3` and `gigaam-multilingual-v2`, and 1.0 for `gigaam-v4` and `gigaam-v3-rnnt`, whose tokens are shorter.
+- With 1000–2000 terms each model writes on 15s of noise, 5s of silence in a talk and 10s of digital silence what it writes without them: nothing, but `gigaam-v4`'s "Okay." on the talk's silence.
+- Cost: spelling the list takes about 0.3ms per call for 100 terms and 2.5ms for 1000; decoding a 35s clip takes as long as without it.
+
+Measured on a MacBook Air with an Apple M5 and 32GB, macOS 27. Rerun it with `scripts/wer.py hotwords`. The raw numbers, with the even half, are in [results/](../results).

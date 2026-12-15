@@ -30,7 +30,8 @@ fn check(backend: wavo::Backend) {
   let path = std::env::var_os("WAVO_GIGAAM_V4_GGUF")
     .expect("set WAVO_GIGAAM_V4_GGUF to a converted GigaAM-v4 e2e GGUF");
   let model = wavo::Model::load_with(path, backend).unwrap();
-  let fixture = include_str!("fixtures/gigaam-v4-e2e-rnnt.txt");
+  assert_eq!(model.architecture(), "gigaam_v4");
+  let fixture = include_str!("fixtures/gigaam-v4-fork-legacy.txt");
   for sample in SAMPLES {
     let header = format!("## {sample}");
     let mut lines = fixture.lines().skip_while(|line| *line != header);

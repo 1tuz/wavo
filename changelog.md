@@ -1,3 +1,85 @@
+## v0.9.0 – 2026-12-10
+
+### Features
+
+- Added Cohere Transcribe 2, `cohere-v2-nano` (0.53GB) and `cohere-v2` (2.35GB): 14 languages, cased and punctuated, with the fewest errors of all wavo's models in each of them; `hub::best_for` now picks `cohere-v2` for these languages (#139)
+- Added clean transcripts without fillers, repetitions and false starts for Cohere Transcribe 2: `wavo run --clean`, `wavo serve --clean`, the `clean` request field and `Options::clean` in the library (#139)
+- Added the Neural Engine for `cohere-v2-nano` on a Mac: an hour of audio 1.3× faster than on the GPU, with 40% less energy (#139)
+
+### Fixes
+
+- Fixed GigaAM's RNN-T models losing the first word when the audio starts right on the speech, as in dictation (#138)
+- Fixed a space inserted between the pieces of long Chinese and Japanese audio, with Whisper too (#139)
+
+### Improvements
+
+- Improved model loading on the Neural Engine: about 14% faster for GigaAM and Parakeet (#140)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.8.0...v0.9.0
+
+---
+
+## v0.8.0 – 2026-12-07
+
+### Breaking Changes
+
+- `Options` is no longer `UnwindSafe` or `RefUnwindSafe`, since it can now hold a voice activity detector (#136)
+
+### Features
+
+- Added `--vad` to `wavo run` and `wavo serve` for meetings and other long recordings with pauses: GigaAM's voice activity detector (`gigaam-vad`, 2.9MB) finds the speech, and the model transcribes only that, losing fewer words after long pauses (#136)
+- Added `wavo::Vad` and `Options::vad` to the library, so `Model::transcribe_long` cuts long audio the same way (#136)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.7.2...v0.8.0
+
+---
+
+## v0.7.2 – 2026-12-06
+
+### Features
+
+- Added `Transcript::words()` to the library: each word of a transcript with its start and end times, as fine as the model's timing (#133)
+
+### Fixes
+
+- Fixed an empty speaker line, with no text, that `wavo run --diarize`, `wavo serve`'s `diarized_json` and the library's `Transcript::utterances` could give (#133)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.7.1...v0.7.2
+
+---
+
+## v0.7.1 – 2026-12-04
+
+### Improvements
+
+- Pinned each model to the exact file wavo was tested with, so a new upload to the model's repository or another program updating the Hugging Face cache can't break wavo (#131)
+
+### Fixes
+
+- Fixed a false warning from `wavo pull nemotron-diarization` on a Mac: the diarization model has no Neural Engine path to prepare (#131)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.7.0...v0.7.1
+
+---
+
+## v0.7.0 – 2026-12-03
+
+### Features
+
+- Added Sber's GigaAM v4 and Multilingual v2 models, `gigaam-v4` and `gigaam-multilingual-v2` (#120, by @kalpakprod)
+- Added the Neural Engine for GigaAM v4 and Multilingual v2 (#124)
+- Added hotwords: names and terms to favor with Parakeet and GigaAM's RNN-T models, in the library, `wavo run --hotwords` and `wavo serve` (#129)
+- Added a one-line install script for macOS and Linux (#128)
+
+### Improvements
+
+- Improved GigaAM v3's accuracy on the Neural Engine (#127)
+- Improved `wavo --help` to list only the commands; each command's options are in `wavo help <command>` (#129)
+
+**Full Changelog**: https://github.com/vladkens/wavo/compare/v0.6.0...v0.7.0
+
+---
+
 ## v0.6.0 – 2026-11-18
 
 ### Features

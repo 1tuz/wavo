@@ -15,11 +15,11 @@ override ROWS: u32 = 64u;
 
 struct Params {
   m: u32,
-  // Output columns per row of c (before the dual ones).
+  // Output columns per row of c (before the dual ones); embed: c's first output.
   n: u32,
   k: u32,
   // With v = a·Wᵀ + bias, c = v, 1: SiLU(v), 2: ReLU(v), 3: c + alpha·v, 4: GELU(v), 5: c + GELU(v),
-  // 6: tanh(v).
+  // 6: tanh(v), 7: SwishR(v), 8: SwishL(v) (GigaAM Zapformer).
   mode: u32,
   alpha: f32,
   // Rows of c are n + dual wide: outputs j < dual are written again at n + j with bias[n + j].
@@ -69,6 +69,16 @@ fn gelu(x: f32) -> f32 {
   return 0.5 * x * (1.0 + sign(x) * e);
 }
 
+fn swish_r(v: f32) -> f32 {
+  let u = 0.683202862739563 * v - 0.31602001190185547;
+  return u / (1.0 + exp(-u)) - 0.012898006476461887 * v + 0.133248575988922;
+}
+
+fn swish_l(v: f32) -> f32 {
+  let u = 0.639521598815918 * v - 2.087040662765503;
+  return u / (1.0 + exp(-u)) - 0.021007252857089043 * v + 0.2303316444158554;
+}
+
 fn store_one(i: u32, v: f32) {
   switch p.mode {
     case 1u: { c[i] = v / (1.0 + exp(-v)); }
@@ -78,6 +88,8 @@ fn store_one(i: u32, v: f32) {
     case 5u: { c[i] += gelu(v); }
     // tanh(±10) is ±1 in f32; some drivers' tanh overflows to NaN on large inputs.
     case 6u: { c[i] = tanh(clamp(v, -10.0, 10.0)); }
+    case 7u: { c[i] = swish_r(v); }
+    case 8u: { c[i] = swish_l(v); }
     default: { c[i] = v; }
   }
 }
@@ -308,20 +320,20 @@ fn gemv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
 @group(0) @binding(5) var<storage, read> ids: array<u32>;
 
-// c = W[ids[m]] + a[offset..] + bias for k values: a row of an embedding table in its GGUF type,
-// plus a position's row.
+// Row r of c from float n on = W[ids[m + r]] + a[offset..] + bias for k values: a row of an
+// embedding table in its GGUF type, plus a position's row. Grid: (k / 256, rows).
 @compute @workgroup_size(256)
 fn embed(@builtin(global_invocation_id) id: vec3<u32>) {
   let i = id.x;
   if (i >= p.k) {
     return;
   }
-  let x = ids[p.m] * p.k + i;
+  let x = ids[p.m + id.y] * p.k + i;
   var v: f32;
   switch WTYPE {
     case 0u: { v = bitcast<f32>(w[x]); }
     case 1u: { v = unpack2x16float(w[x / 2u])[x % 2u]; }
     default: { v = f32(unpack4xI8(w[x / 4u])[x % 4u]) * scale(x / 32u); }
   }
-  c[i] = v + a[p.offset + i] + bias[i];
+  c[p.n + id.y * p.k + i] = v + a[p.offset + i] + bias[i];
 }
